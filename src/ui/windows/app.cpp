@@ -1,0 +1,604 @@
+#include "ui/windows/app.hpp"
+
+#include "base/log.hpp"
+#include "base/utf.hpp"
+#include "host/native_messaging.hpp"
+#include "http/url.hpp"
+#include "os/paths.hpp"
+#include "ui/platform/windows_integration.hpp"
+
+#include "include/core/SkImageInfo.h"
+#include "include/gpu/ganesh/SkSurfaceGanesh.h"
+
+#include <chrono>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+namespace rdm {
+namespace {
+
+[[nodiscard]] bool LooksLikeHttpUrl(std::string_view sv) noexcept {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.size() < 10U || sv.size() > 4096U) {
+        return false;
+    }
+    if (sv.find_first_of(" \t\r\n") != std::string_view::npos) {
+        return false;
+    }
+    auto parsed = Url::Parse(sv);
+    return parsed && (parsed->scheme == "http" || parsed->scheme == "https");
+}
+
+} // namespace
+
+App::~App() noexcept { ShutdownAll(); }
+
+bool App::IsDarkThemeActive() const noexcept {
+    if (!engine_) {
+        return SystemPrefersDarkTheme();
+    }
+    switch (engine_->Settings().theme_mode) {
+    case ThemeMode::Dark:
+        return true;
+    case ThemeMode::Light:
+        return false;
+    case ThemeMode::System:
+    default:
+        return SystemPrefersDarkTheme();
+    }
+}
+
+void App::RefreshTheme() {
+    const bool dark = IsDarkThemeActive();
+    palette_ = dark ? ThemePalette::Dark() : ThemePalette::Light();
+    if (main_window_) {
+        main_window_->UpdatePalette(dark);
+    }
+    for (auto& [id, pw] : progress_windows_) {
+        if (pw) {
+            pw->UpdatePalette(palette_, dark);
+        }
+    }
+    if (add_url_dlg_) {
+        add_url_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (settings_dlg_) {
+        settings_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (scheduler_dlg_) {
+        scheduler_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (remove_dlg_) {
+        remove_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (about_dlg_) {
+        about_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (complete_dlg_) {
+        complete_dlg_->UpdatePalette(palette_, dark);
+    }
+}
+
+bool App::InitEngineAndState(const AppStartupOptions& opts, bool load_state) {
+    portable_ = opts.portable || IsPortableMode();
+    state_dir_ = opts.state_dir_override.value_or(ResolveStateDirectory());
+    ui_state_path_ = state_dir_ / "ui_state.json";
+
+    if (load_state) {
+        if (auto loaded_ui = LoadUiState(ui_state_path_)) {
+            ui_state_ = *loaded_ui;
+        }
+    }
+
+    EngineOptions eopts;
+    eopts.default_download_dir = DefaultDownloadDirectory();
+    eopts.load_persisted_state = load_state;
+
+    auto eng_res = Engine::Create(state_dir_, std::move(eopts));
+    if (!eng_res) {
+        GlobalLogger().Log(LogLevel::Error, "ui",
+                           "Engine::Create failed: " + eng_res.error().message);
+        return false;
+    }
+    engine_ = std::move(*eng_res);
+
+    if (!gpu_.Initialize()) {
+        engine_->Stop();
+        engine_.reset();
+        return false;
+    }
+    fonts_.Initialize(gpu_.FontMgr());
+    palette_ = IsDarkThemeActive() ? ThemePalette::Dark() : ThemePalette::Light();
+
+    add_url_dlg_ = std::make_unique<AddUrlDialog>(gpu_, *engine_, fonts_, palette_);
+    settings_dlg_ = std::make_unique<SettingsDialog>(gpu_, *engine_, fonts_, palette_);
+    scheduler_dlg_ = std::make_unique<SchedulerDialog>(gpu_, *engine_, fonts_, palette_);
+    remove_dlg_ = std::make_unique<RemoveDialog>(gpu_, fonts_, palette_);
+    about_dlg_ = std::make_unique<AboutDialog>(gpu_, fonts_, palette_);
+    complete_dlg_ = std::make_unique<DownloadCompleteDialog>(gpu_, fonts_, palette_);
+
+    return true;
+}
+
+void App::ShutdownAll() noexcept {
+    pipe_server_.Stop();
+    progress_windows_.clear();
+    add_url_dlg_.reset();
+    settings_dlg_.reset();
+    scheduler_dlg_.reset();
+    remove_dlg_.reset();
+    about_dlg_.reset();
+    complete_dlg_.reset();
+
+    if (main_window_) {
+        main_window_->SyncUiStateToPlacement();
+        main_window_->Destroy();
+        main_window_.reset();
+    }
+    if (!ui_state_path_.empty()) {
+        (void)SaveUiStateAtomic(ui_state_path_, ui_state_);
+    }
+    SetSystemSleepInhibited(false);
+    if (engine_) {
+        engine_->Stop();
+        engine_.reset();
+    }
+    gpu_.Shutdown();
+    single_instance_.Release();
+}
+
+int App::Run(const AppStartupOptions& opts) {
+    const bool effective_portable = opts.portable || IsPortableMode();
+    if (const auto acq =
+            single_instance_.Acquire(DefaultSingleInstanceMutexName(effective_portable));
+        acq && !*acq) {
+        PipeCommand cmd;
+        if (opts.initial_url && LooksLikeHttpUrl(*opts.initial_url)) {
+            cmd.kind = PipeCommand::Kind::Add;
+            cmd.url = *opts.initial_url;
+            cmd.auto_start = false;
+        } else {
+            cmd.kind = PipeCommand::Kind::Show;
+        }
+        (void)PipeClient::Send(DefaultPipeName(effective_portable), cmd, 2000);
+        return 0;
+    }
+
+    if (!InitEngineAndState(opts, true)) {
+        return 1;
+    }
+
+    MainWindowActions actions;
+    actions.on_add_url = [this](std::string initial) {
+        OpenAddUrlDialog(AddUrlPrefill{std::move(initial), {}, {}, {}, {}, {}});
+    };
+    actions.on_open_settings = [this]() {
+        settings_dlg_->Open(
+            main_window_->Hwnd(), IsDarkThemeActive(), portable_,
+            [this](const AppSettings& next) {
+                RefreshTheme();
+                if (main_window_) {
+                    main_window_->Window().SetTrayClipboardChecked(next.clipboard_monitor);
+                    (void)main_window_->Window().SetClipboardWatcherEnabled(
+                        next.clipboard_monitor);
+                }
+            },
+            [this]() -> std::string {
+                const auto host_exe = CurrentExeDirectory() / L"rdm_host.exe";
+                const auto res = RegisterBrowserMessagingHosts(state_dir_, host_exe);
+                return res ? "Registered Chrome, Edge, and Firefox native hosts."
+                           : ("Registration failed: " + res.error().message);
+            });
+    };
+    actions.on_open_scheduler = [this]() {
+        scheduler_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
+    };
+    actions.on_open_about = [this]() {
+        about_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
+    };
+    actions.on_open_progress = [this](DownloadId id) { OpenProgressWindow(id); };
+    actions.on_request_remove = [this](std::vector<DownloadId> ids) {
+        const std::string msg = ids.size() == 1U
+                                    ? "1 download will be removed."
+                                    : (std::to_string(ids.size()) + " downloads will be removed.");
+        remove_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), std::move(ids), msg,
+                          [this](std::vector<DownloadId> confirmed, bool del_files) {
+                              for (DownloadId did : confirmed) {
+                                  progress_windows_.erase(did);
+                                  (void)engine_->Remove(did, del_files);
+                              }
+                          });
+    };
+    actions.on_toggle_clipboard_monitor = [this]() {
+        auto next = engine_->Settings();
+        next.clipboard_monitor = !next.clipboard_monitor;
+        (void)engine_->UpdateSettings(next);
+        if (main_window_) {
+            main_window_->Window().SetTrayClipboardChecked(next.clipboard_monitor);
+            (void)main_window_->Window().SetClipboardWatcherEnabled(next.clipboard_monitor);
+        }
+    };
+    actions.on_clipboard_update = [this]() {
+        if (!engine_->Settings().clipboard_monitor || !main_window_) {
+            return;
+        }
+        std::string txt = Win32Window::GetClipboardText(main_window_->Hwnd());
+        while (!txt.empty() && (txt.front() == ' ' || txt.front() == '\r' || txt.front() == '\n' ||
+                                txt.front() == '\t')) {
+            txt.erase(txt.begin());
+        }
+        while (!txt.empty() && (txt.back() == ' ' || txt.back() == '\r' || txt.back() == '\n' ||
+                                txt.back() == '\t')) {
+            txt.pop_back();
+        }
+        if (LooksLikeHttpUrl(txt) && txt != last_clipboard_url_) {
+            last_clipboard_url_ = txt;
+            HandleDroppedOrClipboardUrl(std::move(txt));
+        }
+    };
+    actions.on_system_settings_changed = [this]() { RefreshTheme(); };
+    actions.on_drop_files = [this](std::vector<std::filesystem::path> files) {
+        HandleDroppedFiles(files);
+    };
+    actions.on_drop_text = [this](std::string url) { HandleDroppedOrClipboardUrl(std::move(url)); };
+    actions.on_wake = [this]() { ProcessWake(); };
+    actions.on_exit = [this]() {
+        if (main_window_) {
+            main_window_->SyncUiStateToPlacement();
+            main_window_->Window().RequestQuit();
+        }
+    };
+
+    main_window_ = std::make_unique<MainWindow>(gpu_, *engine_, fonts_, palette_, ui_state_,
+                                                std::move(actions));
+    if (!main_window_->Create(opts.start_minimized, IsDarkThemeActive())) {
+        ShutdownAll();
+        return 1;
+    }
+
+    engine_->SetWakeCallback([this]() {
+        if (main_window_) {
+            main_window_->PostWake();
+        }
+    });
+    engine_->SetCompletionCallback([this](DownloadId id, Result<std::filesystem::path> res) {
+        {
+            std::scoped_lock lk(pending_mutex_);
+            pending_completions_.push_back(PendingCompletion{id, std::move(res)});
+        }
+        if (main_window_) {
+            main_window_->PostWake();
+        }
+    });
+    engine_->SetPostActionCallback([this](PostQueueAction act, std::string cmd) {
+        {
+            std::scoped_lock lk(pending_mutex_);
+            pending_post_actions_.push_back(PendingPostAction{act, std::move(cmd)});
+        }
+        if (main_window_) {
+            main_window_->PostWake();
+        }
+    });
+
+    main_window_->OnSnapshot(engine_->Snapshot(), true);
+
+    const auto host_exe = CurrentExeDirectory() / L"rdm_host.exe";
+    if (std::filesystem::exists(host_exe)) {
+        (void)RegisterBrowserMessagingHosts(state_dir_, host_exe);
+    }
+
+    (void)pipe_server_.Start(DefaultPipeName(portable_), [this](PipeCommand cmd) {
+        {
+            std::scoped_lock lk(pending_mutex_);
+            pending_pipe_cmds_.push_back(std::move(cmd));
+        }
+        if (main_window_) {
+            main_window_->PostWake();
+        }
+    });
+
+    if (opts.initial_url && LooksLikeHttpUrl(*opts.initial_url)) {
+        OpenAddUrlDialog(AddUrlPrefill{*opts.initial_url, {}, {}, {}, {}, {}});
+    }
+
+    const int exit_code = Win32Window::RunMessageLoop();
+    ShutdownAll();
+    return exit_code;
+}
+
+void App::ProcessWake() {
+    if (!engine_ || !main_window_) {
+        return;
+    }
+    const auto snap = engine_->Snapshot();
+    main_window_->OnSnapshot(snap);
+    SetSystemSleepInhibited(snap && snap->active_count > 0U);
+
+    if (snap) {
+        for (auto it = progress_windows_.begin(); it != progress_windows_.end();) {
+            if (!it->second || !it->second->IsOpen()) {
+                it = progress_windows_.erase(it);
+                continue;
+            }
+            const auto item_it = std::find_if(snap->items.begin(), snap->items.end(),
+                                              [id = it->first](const DownloadItemSnapshot& s) {
+                                                  return s.id == id;
+                                              });
+            if (item_it != snap->items.end()) {
+                it->second->UpdateFromSnapshot(*item_it);
+            }
+            ++it;
+        }
+    }
+
+    std::vector<PendingCompletion> completions;
+    std::vector<PendingPostAction> post_actions;
+    std::vector<PipeCommand> pipe_cmds;
+    {
+        std::scoped_lock lk(pending_mutex_);
+        completions.swap(pending_completions_);
+        post_actions.swap(pending_post_actions_);
+        pipe_cmds.swap(pending_pipe_cmds_);
+    }
+
+    for (auto& cmd : pipe_cmds) {
+        if (cmd.kind == PipeCommand::Kind::Show) {
+            main_window_->Window().ShowAndRestore();
+        } else if (cmd.kind == PipeCommand::Kind::Add && LooksLikeHttpUrl(cmd.url)) {
+            AddUrlPrefill prefill;
+            prefill.url = std::move(cmd.url);
+            prefill.filename = std::move(cmd.filename);
+            prefill.referer = std::move(cmd.referer);
+            prefill.cookies = std::move(cmd.cookies);
+            prefill.category = std::move(cmd.category);
+            prefill.save_dir = std::move(cmd.save_dir);
+            OpenAddUrlDialog(std::move(prefill));
+        }
+    }
+
+    for (const auto& c : completions) {
+        if (!c.result) {
+            continue;
+        }
+        if (auto pw_it = progress_windows_.find(c.id); pw_it != progress_windows_.end()) {
+            pw_it->second->Close();
+            progress_windows_.erase(pw_it);
+        }
+        const auto settings = engine_->Settings();
+        if (!settings.show_progress_windows) {
+            continue;
+        }
+        if (snap) {
+            const auto item_it = std::find_if(snap->items.begin(), snap->items.end(),
+                                              [id = c.id](const DownloadItemSnapshot& s) {
+                                                  return s.id == id;
+                                              });
+            if (item_it != snap->items.end()) {
+                if (main_window_->Window().IsVisible()) {
+                    CompletedDownloadInfo info;
+                    info.filename = item_it->filename;
+                    info.url = item_it->url;
+                    info.final_path = *c.result;
+                    info.total_size = item_it->total_size.value_or(item_it->downloaded_bytes);
+                    info.added_at_epoch_sec = item_it->added_at_epoch_sec;
+                    info.completed_at_epoch_sec = item_it->completed_at_epoch_sec;
+                    complete_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), std::move(info));
+                } else {
+                    main_window_->Window().ShowTrayBalloon(
+                        L"Download Complete", Utf8ToWide(item_it->filename).value_or(L"File saved"));
+                }
+            }
+        }
+    }
+
+    for (const auto& pa : post_actions) {
+        ExecutePostAction(pa.action, pa.command);
+    }
+}
+
+void App::OpenAddUrlDialog(AddUrlPrefill prefill) {
+    if (!main_window_ || !add_url_dlg_) {
+        return;
+    }
+    HWND owner = main_window_->Window().IsVisible() ? main_window_->Hwnd() : nullptr;
+    add_url_dlg_->Open(owner, IsDarkThemeActive(), std::move(prefill),
+                       [this](AddDownloadRequest req) {
+                           const bool start_now = req.start_immediately;
+                           const auto added = engine_->AddDownload(std::move(req));
+                           if (added && start_now && engine_->Settings().show_progress_windows) {
+                               OpenProgressWindow(*added);
+                           }
+                       });
+}
+
+void App::OpenProgressWindow(DownloadId id) {
+    if (!main_window_ || !engine_) {
+        return;
+    }
+    if (auto it = progress_windows_.find(id); it != progress_windows_.end() && it->second) {
+        if (it->second->IsOpen()) {
+            return;
+        }
+        progress_windows_.erase(it);
+    }
+    const auto snap = engine_->Snapshot();
+    if (!snap) {
+        return;
+    }
+    const auto item_it = std::find_if(snap->items.begin(), snap->items.end(),
+                                      [id](const DownloadItemSnapshot& s) { return s.id == id; });
+    if (item_it == snap->items.end()) {
+        return;
+    }
+    auto pw = std::make_unique<ProgressWindow>(gpu_, *engine_, id, fonts_, palette_);
+    if (pw->Open(main_window_->Hwnd(), IsDarkThemeActive(), *item_it, [](DownloadId) {})) {
+        progress_windows_.emplace(id, std::move(pw));
+    }
+}
+
+void App::HandleDroppedFiles(const std::vector<std::filesystem::path>& files) {
+    for (const auto& p : files) {
+        std::ifstream in(p);
+        if (!in.is_open()) {
+            continue;
+        }
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("URL=", 0) == 0) {
+                line.erase(0, 4);
+            }
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (LooksLikeHttpUrl(line)) {
+                AddDownloadRequest req;
+                req.url = line;
+                (void)engine_->AddDownload(std::move(req));
+            }
+        }
+    }
+}
+
+void App::HandleDroppedOrClipboardUrl(std::string url) {
+    OpenAddUrlDialog(AddUrlPrefill{std::move(url), {}, {}, {}, {}, {}});
+}
+
+void App::ExecutePostAction(PostQueueAction action, const std::string& command) {
+    switch (action) {
+    case PostQueueAction::Sleep:
+        (void)ExecuteSystemPowerAction(SystemPowerAction::Sleep);
+        break;
+    case PostQueueAction::Hibernate:
+        (void)ExecuteSystemPowerAction(SystemPowerAction::Hibernate);
+        break;
+    case PostQueueAction::Shutdown:
+        (void)ExecuteSystemPowerAction(SystemPowerAction::Shutdown);
+        break;
+    case PostQueueAction::RunCommand:
+        if (!command.empty()) {
+            (void)RunPostDownloadCommand(command, "", state_dir_);
+        }
+        break;
+    case PostQueueAction::None:
+    default:
+        break;
+    }
+}
+
+int App::RunSelfTest() {
+    std::error_code ec;
+    const auto unique_tag = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto temp_dir = std::filesystem::temp_directory_path(ec) / ("rdm_selftest_" + unique_tag);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    AppStartupOptions opts;
+    opts.portable = true;
+    opts.state_dir_override = temp_dir;
+    if (!InitEngineAndState(opts, false)) {
+        std::filesystem::remove_all(temp_dir, ec);
+        return 2;
+    }
+
+    auto render_check = [&](int w, int h, auto&& draw_fn) -> bool {
+        const SkImageInfo info = SkImageInfo::MakeN32Premul(w, h);
+        sk_sp<SkSurface> surf =
+            SkSurfaces::RenderTarget(gpu_.GrContext(), skgpu::Budgeted::kNo, info);
+        if (!surf) {
+            return false;
+        }
+        SkCanvas* canvas = surf->getCanvas();
+        if (canvas == nullptr) {
+            return false;
+        }
+        canvas->clear(ToSkColor(palette_.bg_surface));
+        draw_fn(canvas, static_cast<float>(w), static_cast<float>(h));
+        gpu_.GrContext()->flushAndSubmit(surf.get(), GrSyncCpu::kYes);
+
+        std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+        if (!surf->readPixels(info, pixels.data(), static_cast<std::size_t>(w) * 4U, 0, 0)) {
+            return false;
+        }
+        const std::uint32_t bg = pixels.front();
+        return std::any_of(pixels.begin(), pixels.end(), [bg](std::uint32_t p) { return p != bg; });
+    };
+
+    MainWindow mw(gpu_, *engine_, fonts_, palette_, ui_state_, MainWindowActions{});
+    mw.OnSnapshot(engine_->Snapshot(), false);
+
+    DownloadItemSnapshot sample_item;
+    sample_item.id = 1;
+    sample_item.url = "https://example.com/payload.bin";
+    sample_item.filename = "payload.bin";
+    sample_item.category = "General";
+    sample_item.save_dir = temp_dir;
+    sample_item.state = TaskState::Downloading;
+    sample_item.total_size = 4096ULL * 1024ULL;
+    sample_item.downloaded_bytes = 2048ULL * 1024ULL;
+    sample_item.speed_bps = 1024ULL * 1024ULL;
+    sample_item.eta_seconds = 2;
+    sample_item.active_connections = 4;
+    sample_item.max_connections = 8;
+    sample_item.segments = {
+        {1, 0, 512ULL * 1024ULL, 1024ULL * 1024ULL},
+        {2, 1024ULL * 1024ULL, 1536ULL * 1024ULL, 2048ULL * 1024ULL},
+    };
+    ProgressWindow pw(gpu_, *engine_, 1, fonts_, palette_);
+    pw.UpdateFromSnapshot(sample_item, false);
+
+    bool ok = true;
+    ok &= render_check(1160, 680, [&](SkCanvas* c, float w, float h) { mw.RenderOffscreen(c, w, h); });
+    ok &= render_check(540, 360, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
+    ok &= render_check(620, 390, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(560, 410, [&](SkCanvas* c, float w, float h) { settings_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(480, 340, [&](SkCanvas* c, float w, float h) { scheduler_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(500, 216, [&](SkCanvas* c, float w, float h) { complete_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(420, 190, [&](SkCanvas* c, float w, float h) { remove_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(460, 340, [&](SkCanvas* c, float w, float h) { about_dlg_->RenderOffscreen(c, w, h); });
+
+    const std::string long_probe = "2.45 GiB | Resumable (Range)";
+    const float full_probe_w =
+        fonts_.ui.measureText(long_probe.data(), long_probe.size(), SkTextEncoding::kUTF8);
+    const std::string ell_near =
+        EllipsizeText(long_probe, fonts_.ui, std::max(24.0F, full_probe_w - 1.0F));
+    const std::string ell_narrow = EllipsizeText(long_probe, fonts_.ui, 48.0F);
+    const std::string ell_utf8 = EllipsizeText("Professor-Layton-\xC3\xA9-World.zip", fonts_.ui, 60.0F);
+    ok &= !ell_near.empty() && !ell_narrow.empty() && !ell_utf8.empty();
+
+    // Exercise real Win32Window + WindowSurface creation/destruction for MainWindow, AddUrlDialog, ProgressWindow
+    main_window_ = std::make_unique<MainWindow>(gpu_, *engine_, fonts_, palette_, ui_state_,
+                                                MainWindowActions{});
+    if (!main_window_->Create(true, true)) {
+        ok = false;
+    } else {
+        Win32Window::PumpPendingMessages();
+        AddUrlPrefill prefill;
+        prefill.url = "https://example.com/selftest.zip";
+        prefill.filename = "selftest.zip";
+        (void)add_url_dlg_->Open(nullptr, true, std::move(prefill), [](AddDownloadRequest) {});
+        Win32Window::PumpPendingMessages();
+        add_url_dlg_->Close();
+        Win32Window::PumpPendingMessages();
+
+        ProgressWindow real_pw(gpu_, *engine_, 1, fonts_, palette_);
+        (void)real_pw.Open(nullptr, true, sample_item, [](DownloadId) {});
+        Win32Window::PumpPendingMessages();
+        real_pw.Close();
+        Win32Window::PumpPendingMessages();
+    }
+
+    ShutdownAll();
+    std::filesystem::remove_all(temp_dir, ec);
+    return ok ? 0 : 3;
+}
+
+} // namespace rdm

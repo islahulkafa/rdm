@@ -1,0 +1,17 @@
+build/
+build-asan/
+build-ubsan/
+build-fuzz/
+build-release/
+build-bench/
+.vs/
+.vscode/
+.superpowers/
+*.user
+*.pdb
+*.ilk
+*.obj
+*.exe
+*.dll
+*.lib
+state/

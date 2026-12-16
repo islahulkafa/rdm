@@ -1,0 +1,873 @@
+#include "ui/layout/widget_state.hpp"
+
+#include "ui/layout/animation.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+
+namespace rdm {
+
+namespace {
+
+constexpr std::size_t kMaxUndoSnapshots = 64;
+constexpr std::uint32_t kVkBack = 0x08U;
+constexpr std::uint32_t kVkEnd = 0x23U;
+constexpr std::uint32_t kVkHome = 0x24U;
+constexpr std::uint32_t kVkLeft = 0x25U;
+constexpr std::uint32_t kVkRight = 0x27U;
+constexpr std::uint32_t kVkDelete = 0x2EU;
+
+void AppendUtf8(std::string& dst, std::uint32_t cp) {
+    if (cp <= 0x7FU) {
+        dst.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        dst.push_back(static_cast<char>(0xC0U | ((cp >> 6U) & 0x1FU)));
+        dst.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        dst.push_back(static_cast<char>(0xE0U | ((cp >> 12U) & 0x0FU)));
+        dst.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        dst.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0x10FFFFU) {
+        dst.push_back(static_cast<char>(0xF0U | ((cp >> 18U) & 0x07U)));
+        dst.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+        dst.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        dst.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
+
+[[nodiscard]] bool IsUtf8Continuation(unsigned char byte) noexcept {
+    return (byte & 0xC0U) == 0x80U;
+}
+
+[[nodiscard]] std::size_t StepCodepointLeft(std::string_view text, std::size_t pos) noexcept {
+    if (pos == 0 || text.empty()) {
+        return 0;
+    }
+    std::size_t p = std::min(pos, text.size()) - 1U;
+    while (p > 0 && IsUtf8Continuation(static_cast<unsigned char>(text[p]))) {
+        --p;
+    }
+    return p;
+}
+
+[[nodiscard]] std::size_t StepCodepointRight(std::string_view text, std::size_t pos) noexcept {
+    if (pos >= text.size()) {
+        return text.size();
+    }
+    std::size_t p = pos + 1U;
+    while (p < text.size() && IsUtf8Continuation(static_cast<unsigned char>(text[p]))) {
+        ++p;
+    }
+    return p;
+}
+
+enum class CharClass : std::uint8_t { Space, Word, Punct };
+
+[[nodiscard]] CharClass ClassifyByte(unsigned char ch) noexcept {
+    if (ch <= 0x20U || std::isspace(ch) != 0) {
+        return CharClass::Space;
+    }
+    if (ch >= 0x80U || std::isalnum(ch) != 0 || ch == '_') {
+        return CharClass::Word;
+    }
+    return CharClass::Punct;
+}
+
+[[nodiscard]] std::size_t PrevWordBoundary(std::string_view text, std::size_t pos) noexcept {
+    std::size_t p = std::min(pos, text.size());
+    while (p > 0 && ClassifyByte(static_cast<unsigned char>(text[StepCodepointLeft(text, p)])) ==
+                         CharClass::Space) {
+        p = StepCodepointLeft(text, p);
+    }
+    if (p == 0) {
+        return 0;
+    }
+    const CharClass target =
+        ClassifyByte(static_cast<unsigned char>(text[StepCodepointLeft(text, p)]));
+    while (p > 0) {
+        const std::size_t prev = StepCodepointLeft(text, p);
+        if (ClassifyByte(static_cast<unsigned char>(text[prev])) != target) {
+            break;
+        }
+        p = prev;
+    }
+    return p;
+}
+
+[[nodiscard]] std::size_t NextWordBoundary(std::string_view text, std::size_t pos) noexcept {
+    std::size_t p = std::min(pos, text.size());
+    if (p >= text.size()) {
+        return text.size();
+    }
+    const CharClass initial = ClassifyByte(static_cast<unsigned char>(text[p]));
+    if (initial != CharClass::Space) {
+        while (p < text.size() &&
+               ClassifyByte(static_cast<unsigned char>(text[p])) == initial) {
+            p = StepCodepointRight(text, p);
+        }
+    }
+    while (p < text.size() &&
+           ClassifyByte(static_cast<unsigned char>(text[p])) == CharClass::Space) {
+        p = StepCodepointRight(text, p);
+    }
+    return p;
+}
+
+} // namespace
+
+void TextInputState::SetText(std::string value) {
+    text = std::move(value);
+    cursor = text.size();
+    anchor = cursor;
+    scroll_x = 0.0F;
+    ClearHistory();
+}
+
+void TextInputState::Focus(bool select_all) noexcept {
+    focused = true;
+    if (select_all) {
+        SelectAll();
+    }
+}
+
+void TextInputState::Blur() noexcept {
+    focused = false;
+    mouse_selecting = false;
+    anchor = cursor;
+    last_edit_group = EditGroup::None;
+}
+
+std::pair<std::size_t, std::size_t> TextInputState::SelectionRange() const noexcept {
+    return {std::min(cursor, anchor), std::max(cursor, anchor)};
+}
+
+std::string_view TextInputState::SelectedText() const noexcept {
+    const auto [lo, hi] = SelectionRange();
+    if (lo == hi || hi > text.size()) {
+        return {};
+    }
+    return std::string_view(text).substr(lo, hi - lo);
+}
+
+void TextInputState::SelectAll() noexcept {
+    anchor = 0;
+    cursor = text.size();
+}
+
+void TextInputState::SelectWordAt(std::size_t byte_pos) noexcept {
+    if (text.empty()) {
+        anchor = 0;
+        cursor = 0;
+        return;
+    }
+    std::size_t p = std::min(byte_pos, text.size());
+    if (p == text.size()) {
+        p = StepCodepointLeft(text, p);
+    } else {
+        while (p > 0 && IsUtf8Continuation(static_cast<unsigned char>(text[p]))) {
+            --p;
+        }
+    }
+    const CharClass target = ClassifyByte(static_cast<unsigned char>(text[p]));
+    std::size_t lo = p;
+    while (lo > 0) {
+        const std::size_t prev = StepCodepointLeft(text, lo);
+        if (ClassifyByte(static_cast<unsigned char>(text[prev])) != target) {
+            break;
+        }
+        lo = prev;
+    }
+    std::size_t hi = StepCodepointRight(text, p);
+    while (hi < text.size() && ClassifyByte(static_cast<unsigned char>(text[hi])) == target) {
+        hi = StepCodepointRight(text, hi);
+    }
+    anchor = lo;
+    cursor = hi;
+}
+
+void TextInputState::ClearHistory() noexcept {
+    undo_stack.clear();
+    redo_stack.clear();
+    last_edit_group = EditGroup::None;
+}
+
+void TextInputState::RecordUndo(EditGroup group) {
+    redo_stack.clear();
+    if (group != EditGroup::Replace && group == last_edit_group && !undo_stack.empty()) {
+        return;
+    }
+    if (undo_stack.size() >= kMaxUndoSnapshots) {
+        undo_stack.erase(undo_stack.begin());
+    }
+    undo_stack.push_back(UndoSnapshot{text, cursor, anchor});
+    last_edit_group = group;
+}
+
+bool TextInputState::Undo() {
+    if (undo_stack.empty()) {
+        return false;
+    }
+    redo_stack.push_back(UndoSnapshot{text, cursor, anchor});
+    auto snap = std::move(undo_stack.back());
+    undo_stack.pop_back();
+    text = std::move(snap.text);
+    cursor = std::min(snap.cursor, text.size());
+    anchor = std::min(snap.anchor, text.size());
+    last_edit_group = EditGroup::None;
+    return true;
+}
+
+bool TextInputState::Redo() {
+    if (redo_stack.empty()) {
+        return false;
+    }
+    undo_stack.push_back(UndoSnapshot{text, cursor, anchor});
+    auto snap = std::move(redo_stack.back());
+    redo_stack.pop_back();
+    text = std::move(snap.text);
+    cursor = std::min(snap.cursor, text.size());
+    anchor = std::min(snap.anchor, text.size());
+    last_edit_group = EditGroup::None;
+    return true;
+}
+
+void TextInputState::DeleteSelection() {
+    const auto [lo, hi] = SelectionRange();
+    if (lo == hi) {
+        return;
+    }
+    RecordUndo(EditGroup::Replace);
+    text.erase(lo, hi - lo);
+    cursor = lo;
+    anchor = lo;
+}
+
+void TextInputState::InsertText(std::string_view utf8) {
+    std::string filtered;
+    filtered.reserve(utf8.size());
+    for (unsigned char ch : utf8) {
+        if (ch >= 0x20U && ch != 0x7FU) {
+            filtered.push_back(static_cast<char>(ch));
+        }
+    }
+    if (filtered.empty() && !HasSelection()) {
+        return;
+    }
+    RecordUndo(EditGroup::Replace);
+    if (HasSelection()) {
+        const auto [lo, hi] = SelectionRange();
+        text.erase(lo, hi - lo);
+        cursor = lo;
+    }
+    text.insert(cursor, filtered);
+    cursor += filtered.size();
+    anchor = cursor;
+}
+
+void TextInputState::InsertChar(std::uint32_t codepoint) {
+    if (codepoint < 0x20U || codepoint == 0x7FU) {
+        return;
+    }
+    if (HasSelection()) {
+        RecordUndo(EditGroup::Replace);
+        const auto [lo, hi] = SelectionRange();
+        text.erase(lo, hi - lo);
+        cursor = lo;
+    } else {
+        RecordUndo(EditGroup::Insert);
+    }
+    std::string encoded;
+    AppendUtf8(encoded, codepoint);
+    text.insert(cursor, encoded);
+    cursor += encoded.size();
+    anchor = cursor;
+    if (codepoint == 0x20U || codepoint == '\t') {
+        last_edit_group = EditGroup::None;
+    }
+}
+
+void TextInputState::Backspace() {
+    if (HasSelection()) {
+        DeleteSelection();
+        return;
+    }
+    if (cursor == 0) {
+        return;
+    }
+    RecordUndo(EditGroup::Delete);
+    const std::size_t prev = StepCodepointLeft(text, cursor);
+    text.erase(prev, cursor - prev);
+    cursor = prev;
+    anchor = cursor;
+}
+
+void TextInputState::DeleteForward() {
+    if (HasSelection()) {
+        DeleteSelection();
+        return;
+    }
+    if (cursor >= text.size()) {
+        return;
+    }
+    RecordUndo(EditGroup::Delete);
+    const std::size_t next = StepCodepointRight(text, cursor);
+    text.erase(cursor, next - cursor);
+    anchor = cursor;
+}
+
+void TextInputState::DeleteWordBackward() {
+    if (HasSelection()) {
+        DeleteSelection();
+        return;
+    }
+    if (cursor == 0) {
+        return;
+    }
+    RecordUndo(EditGroup::Replace);
+    const std::size_t prev = PrevWordBoundary(text, cursor);
+    text.erase(prev, cursor - prev);
+    cursor = prev;
+    anchor = cursor;
+}
+
+void TextInputState::DeleteWordForward() {
+    if (HasSelection()) {
+        DeleteSelection();
+        return;
+    }
+    if (cursor >= text.size()) {
+        return;
+    }
+    RecordUndo(EditGroup::Replace);
+    const std::size_t next = NextWordBoundary(text, cursor);
+    text.erase(cursor, next - cursor);
+    anchor = cursor;
+}
+
+void TextInputState::MoveLeft(bool extend_selection) noexcept {
+    last_edit_group = EditGroup::None;
+    if (!extend_selection && HasSelection()) {
+        cursor = SelectionRange().first;
+        anchor = cursor;
+        return;
+    }
+    cursor = StepCodepointLeft(text, cursor);
+    if (!extend_selection) {
+        anchor = cursor;
+    }
+}
+
+void TextInputState::MoveRight(bool extend_selection) noexcept {
+    last_edit_group = EditGroup::None;
+    if (!extend_selection && HasSelection()) {
+        cursor = SelectionRange().second;
+        anchor = cursor;
+        return;
+    }
+    cursor = StepCodepointRight(text, cursor);
+    if (!extend_selection) {
+        anchor = cursor;
+    }
+}
+
+void TextInputState::MoveWordLeft(bool extend_selection) noexcept {
+    last_edit_group = EditGroup::None;
+    if (!extend_selection && HasSelection()) {
+        cursor = SelectionRange().first;
+        anchor = cursor;
+        return;
+    }
+    cursor = PrevWordBoundary(text, cursor);
+    if (!extend_selection) {
+        anchor = cursor;
+    }
+}
+
+void TextInputState::MoveWordRight(bool extend_selection) noexcept {
+    last_edit_group = EditGroup::None;
+    if (!extend_selection && HasSelection()) {
+        cursor = SelectionRange().second;
+        anchor = cursor;
+        return;
+    }
+    cursor = NextWordBoundary(text, cursor);
+    if (!extend_selection) {
+        anchor = cursor;
+    }
+}
+
+void TextInputState::MoveHome(bool extend_selection) noexcept {
+    last_edit_group = EditGroup::None;
+    cursor = 0;
+    if (!extend_selection) {
+        anchor = cursor;
+    }
+}
+
+void TextInputState::MoveEnd(bool extend_selection) noexcept {
+    last_edit_group = EditGroup::None;
+    cursor = text.size();
+    if (!extend_selection) {
+        anchor = cursor;
+    }
+}
+
+void TextInputState::EnsureCursorVisible(float cursor_px, float viewport_w, float margin) noexcept {
+    if (viewport_w <= 0.0F) {
+        scroll_x = 0.0F;
+        return;
+    }
+    const float safe_margin = std::min(margin, viewport_w * 0.25F);
+    if (cursor_px - scroll_x > viewport_w - safe_margin) {
+        scroll_x = cursor_px - (viewport_w - safe_margin);
+    } else if (cursor_px - scroll_x < safe_margin) {
+        scroll_x = cursor_px - safe_margin;
+    }
+    scroll_x = std::max(0.0F, scroll_x);
+}
+
+std::uint8_t TextInputState::RegisterClick(float x, float y) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    const bool within_time =
+        click_streak > 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_click_at).count() <= 450;
+    const bool within_dist =
+        std::abs(x - last_click_x) <= 4.0F && std::abs(y - last_click_y) <= 4.0F;
+    if (within_time && within_dist) {
+        click_streak = static_cast<std::uint8_t>((click_streak % 3U) + 1U);
+    } else {
+        click_streak = 1U;
+    }
+    last_click_at = now;
+    last_click_x = x;
+    last_click_y = y;
+    return click_streak;
+}
+
+bool HandleTextInputKey(TextInputState& input, std::uint32_t vk, bool ctrl, bool shift,
+                        const TextInputKeyCallbacks& cb, bool* out_modified) {
+    auto set_mod = [&](bool changed) {
+        if (out_modified != nullptr) {
+            *out_modified = changed;
+        }
+    };
+    if (ctrl && vk == 'Z') {
+        const bool changed = shift ? input.Redo() : input.Undo();
+        set_mod(changed);
+        return true;
+    }
+    if (ctrl && vk == 'Y') {
+        set_mod(input.Redo());
+        return true;
+    }
+    if (ctrl && vk == 'A') {
+        input.SelectAll();
+        set_mod(false);
+        return true;
+    }
+    if (ctrl && vk == 'C') {
+        if (input.HasSelection() && cb.set_clipboard) {
+            cb.set_clipboard(input.SelectedText());
+        }
+        set_mod(false);
+        return true;
+    }
+    if (ctrl && vk == 'X') {
+        if (input.HasSelection()) {
+            if (cb.set_clipboard) {
+                cb.set_clipboard(input.SelectedText());
+            }
+            input.DeleteSelection();
+            set_mod(true);
+        } else {
+            set_mod(false);
+        }
+        return true;
+    }
+    if (ctrl && vk == 'V') {
+        if (cb.get_clipboard) {
+            const std::string before = input.text;
+            input.InsertText(cb.get_clipboard());
+            set_mod(input.text != before);
+        } else {
+            set_mod(false);
+        }
+        return true;
+    }
+    if (vk == kVkBack) {
+        const std::string before = input.text;
+        if (ctrl) {
+            input.DeleteWordBackward();
+        } else {
+            input.Backspace();
+        }
+        set_mod(input.text != before);
+        return true;
+    }
+    if (vk == kVkDelete) {
+        const std::string before = input.text;
+        if (ctrl) {
+            input.DeleteWordForward();
+        } else {
+            input.DeleteForward();
+        }
+        set_mod(input.text != before);
+        return true;
+    }
+    if (vk == kVkLeft) {
+        if (ctrl) {
+            input.MoveWordLeft(shift);
+        } else {
+            input.MoveLeft(shift);
+        }
+        set_mod(false);
+        return true;
+    }
+    if (vk == kVkRight) {
+        if (ctrl) {
+            input.MoveWordRight(shift);
+        } else {
+            input.MoveRight(shift);
+        }
+        set_mod(false);
+        return true;
+    }
+    if (vk == kVkHome) {
+        input.MoveHome(shift);
+        set_mod(false);
+        return true;
+    }
+    if (vk == kVkEnd) {
+        input.MoveEnd(shift);
+        set_mod(false);
+        return true;
+    }
+    return false;
+}
+
+void ScrollState::SetBounds(float content_h, float viewport_h) noexcept {
+    content_height = std::max(0.0F, content_h);
+    viewport_height = std::max(0.0F, viewport_h);
+    Clamp();
+}
+
+void ScrollState::ScrollBy(float delta_y) noexcept {
+    offset_y += delta_y;
+    target_offset_y = offset_y;
+    Clamp();
+}
+
+void ScrollState::SmoothScrollBy(float delta_y, bool animate) noexcept {
+    ScrollToSmooth(target_offset_y + delta_y, animate);
+}
+
+void ScrollState::ScrollToSmooth(float y, bool animate) noexcept {
+    target_offset_y = std::clamp(y, 0.0F, MaxScroll());
+    if (!animate) {
+        offset_y = target_offset_y;
+    }
+}
+
+bool ScrollState::StepAnimation(float dt_sec, bool animate) noexcept {
+    Clamp();
+    const float diff = target_offset_y - offset_y;
+    if (std::abs(diff) <= 0.25F) {
+        offset_y = target_offset_y;
+        return false;
+    }
+    if (!animate) {
+        offset_y = target_offset_y;
+        return false;
+    }
+    const float clamped_dt = std::clamp(dt_sec, 0.0F, 0.05F);
+    if (clamped_dt <= 0.0F) {
+        return true;
+    }
+    const float alpha = 1.0F - std::exp(-AnimTiming::kGlideLambda * clamped_dt);
+    offset_y += diff * alpha;
+    if (std::abs(target_offset_y - offset_y) <= 0.25F) {
+        offset_y = target_offset_y;
+        return false;
+    }
+    return true;
+}
+
+void ScrollState::Clamp() noexcept {
+    const float max_s = MaxScroll();
+    offset_y = std::clamp(offset_y, 0.0F, max_s);
+    target_offset_y = std::clamp(target_offset_y, 0.0F, max_s);
+}
+
+bool ScrollState::IsAnimating() const noexcept {
+    return std::abs(target_offset_y - offset_y) > 0.25F;
+}
+
+float ScrollState::MaxScroll() const noexcept {
+    return std::max(0.0F, content_height - viewport_height);
+}
+
+UiRect ScrollState::ScrollbarThumbRect(UiRect track) const noexcept {
+    if (content_height <= viewport_height || viewport_height <= 0.0F || track.h <= 0.0F) {
+        return {};
+    }
+    const float visible_ratio = std::clamp(viewport_height / content_height, 0.05F, 1.0F);
+    const float thumb_h = std::max(24.0F, track.h * visible_ratio);
+    const float max_s = MaxScroll();
+    const float scroll_ratio = max_s > 0.0F ? (offset_y / max_s) : 0.0F;
+    const float thumb_y = track.y + scroll_ratio * std::max(0.0F, track.h - thumb_h);
+    return UiRect{track.x, thumb_y, track.w, thumb_h};
+}
+
+UiRect ScrollState::ScrollbarTrackRect(UiRect container, float width, float margin) noexcept {
+    if (container.w <= width + margin || container.h <= margin * 2.0F) {
+        return {};
+    }
+    return UiRect{container.x + container.w - width - margin, container.y + margin, width,
+                  container.h - margin * 2.0F};
+}
+
+bool ScrollState::BeginScrollbarDrag(UiRect track, float x, float y) noexcept {
+    if (MaxScroll() <= 0.0F || !track.Contains(x, y)) {
+        return false;
+    }
+    const UiRect thumb = ScrollbarThumbRect(track);
+    if (thumb.Contains(x, y)) {
+        scrollbar_drag_offset = y - thumb.y;
+    } else {
+        scrollbar_drag_offset = thumb.h * 0.5F;
+        UpdateScrollbarDrag(track, y);
+    }
+    scrollbar_dragging = true;
+    return true;
+}
+
+bool ScrollState::UpdateScrollbarDrag(UiRect track, float y) noexcept {
+    const float max_s = MaxScroll();
+    if (max_s <= 0.0F || track.h <= 0.0F) {
+        return false;
+    }
+    const UiRect thumb = ScrollbarThumbRect(track);
+    const float travel = std::max(0.0F, track.h - thumb.h);
+    if (travel <= 0.0F) {
+        return false;
+    }
+    const float rel = std::clamp((y - scrollbar_drag_offset) - track.y, 0.0F, travel);
+    offset_y = (rel / travel) * max_s;
+    target_offset_y = offset_y;
+    Clamp();
+    return true;
+}
+
+void SplitPaneState::BeginDrag(float pointer_y) noexcept {
+    dragging = true;
+    drag_start_y = pointer_y;
+    drag_start_height = bottom_height;
+}
+
+void SplitPaneState::UpdateDrag(float pointer_y, float total_available_height) noexcept {
+    if (!dragging) {
+        return;
+    }
+    const float dy = drag_start_y - pointer_y;
+    const float max_allowed =
+        std::min(max_bottom_height, std::max(min_bottom_height, total_available_height - 140.0F));
+    bottom_height = std::clamp(drag_start_height + dy, min_bottom_height, max_allowed);
+}
+
+void SplitPaneState::EndDrag() noexcept { dragging = false; }
+
+void DropdownState::Close() noexcept {
+    open = false;
+    popup_rect = {};
+    item_rects.clear();
+}
+
+std::optional<std::size_t> DropdownState::HitTestItem(float x, float y) const noexcept {
+    if (!open) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < item_rects.size(); ++i) {
+        if (item_rects[i].Contains(x, y)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+void LayoutDropdownPopup(DropdownState& state, UiRect trigger, float window_w, float window_h,
+                         float item_h, float min_w) noexcept {
+    state.trigger_rect = trigger;
+    state.item_rects.clear();
+    if (state.options.empty()) {
+        state.open = false;
+        state.popup_rect = {};
+        return;
+    }
+    const float w = std::max(trigger.w, min_w);
+    const float h = static_cast<float>(state.options.size()) * item_h;
+    float x = trigger.x;
+    if (x + w > window_w - 6.0F) {
+        x = std::max(6.0F, window_w - w - 6.0F);
+    }
+    float y = trigger.y + trigger.h + 2.0F;
+    if (y + h > window_h - 6.0F) {
+        const float above_y = trigger.y - h - 2.0F;
+        if (above_y >= 6.0F) {
+            y = above_y;
+        } else {
+            y = std::max(6.0F, window_h - h - 6.0F);
+        }
+    }
+    state.popup_rect = UiRect{x, y, w, h};
+    state.item_rects.reserve(state.options.size());
+    for (std::size_t i = 0; i < state.options.size(); ++i) {
+        state.item_rects.push_back(UiRect{x, y + static_cast<float>(i) * item_h, w, item_h});
+    }
+    state.open = true;
+}
+
+UiRect ComputeDialogBodyRect(float win_w, float win_h) noexcept {
+    const float w = std::max(40.0F, win_w - 2.0F * DialogMetrics::kMargin);
+    const float h =
+        std::max(40.0F, win_h - DialogMetrics::kMargin - DialogMetrics::kFooterH - 8.0F);
+    return UiRect{DialogMetrics::kMargin, DialogMetrics::kMargin, w, h};
+}
+
+std::pair<UiRect, UiRect> ComputeDialogFooterButtons(float win_w, float win_h, float primary_w,
+                                                     float cancel_w) noexcept {
+    const float btn_y = win_h - DialogMetrics::kFooterH +
+                        (DialogMetrics::kFooterH - DialogMetrics::kButtonH) * 0.5F;
+    const float primary_x = win_w - DialogMetrics::kMargin - primary_w;
+    const float cancel_x = primary_x - 8.0F - cancel_w;
+    return {UiRect{cancel_x, btn_y, cancel_w, DialogMetrics::kButtonH},
+            UiRect{primary_x, btn_y, primary_w, DialogMetrics::kButtonH}};
+}
+
+bool CycleTextInputFocus(std::span<TextInputState* const> inputs, bool reverse) noexcept {
+    if (inputs.empty()) {
+        return false;
+    }
+    std::optional<std::size_t> cur;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        if (inputs[i] != nullptr && inputs[i]->focused) {
+            cur = i;
+            break;
+        }
+    }
+    const std::size_t n = inputs.size();
+    std::size_t next = 0U;
+    if (cur.has_value()) {
+        next = reverse ? ((*cur + n - 1U) % n) : ((*cur + 1U) % n);
+    } else {
+        next = reverse ? (n - 1U) : 0U;
+    }
+    for (TextInputState* inp : inputs) {
+        if (inp != nullptr) {
+            inp->Blur();
+        }
+    }
+    if (inputs[next] != nullptr) {
+        inputs[next]->Focus(true);
+        return true;
+    }
+    return false;
+}
+
+std::string FormatBytes(std::uint64_t bytes) {
+    static constexpr const char* kUnits[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double val = static_cast<double>(bytes);
+    std::size_t unit = 0;
+    while (val >= 1024.0 && unit < 4) {
+        val /= 1024.0;
+        ++unit;
+    }
+    char buf[64]{};
+    if (unit == 0) {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f %s", val, kUnits[unit]);
+    }
+    return buf;
+}
+
+std::string FormatSpeed(std::uint64_t bytes_per_sec) {
+    if (bytes_per_sec == 0) {
+        return "0 B/s";
+    }
+    return FormatBytes(bytes_per_sec) + "/s";
+}
+
+std::string FormatEta(std::uint64_t seconds) {
+    if (seconds == 0 || seconds >= 3600000ULL) {
+        return "--";
+    }
+    const std::uint64_t hrs = seconds / 3600ULL;
+    const std::uint64_t mins = (seconds % 3600ULL) / 60ULL;
+    const std::uint64_t secs = seconds % 60ULL;
+    char buf[64]{};
+    if (hrs > 0) {
+        std::snprintf(buf, sizeof(buf), "%lluh %02llum", static_cast<unsigned long long>(hrs),
+                      static_cast<unsigned long long>(mins));
+    } else if (mins > 0) {
+        std::snprintf(buf, sizeof(buf), "%llum %02llus", static_cast<unsigned long long>(mins),
+                      static_cast<unsigned long long>(secs));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llus", static_cast<unsigned long long>(secs));
+    }
+    return buf;
+}
+
+UiRect ComputeSearchClearRect(UiRect search_rect) noexcept {
+    constexpr float kBtnSize = 18.0F;
+    const float x = std::max(search_rect.x, search_rect.x + search_rect.w - kBtnSize - 4.0F);
+    const float y = search_rect.y + std::max(0.0F, (search_rect.h - kBtnSize) * 0.5F);
+    return UiRect{x, y, kBtnSize, kBtnSize};
+}
+
+TaskbarProgressSummary
+ComputeTaskbarProgress(std::span<const TaskbarDownloadInput> items) noexcept {
+    TaskbarProgressSummary out;
+    const bool active = std::ranges::any_of(items, [](const auto& t) {
+        return !t.is_complete && t.is_downloading;
+    });
+    bool all_paused = !items.empty();
+    bool any_error = false;
+    double total = 0;
+    double completed = 0;
+    for (const auto& t : items) {
+        any_error |= t.is_error;
+        if (t.is_complete) {
+            continue;
+        }
+        all_paused &= t.is_paused;
+        if (active && t.is_paused) {
+            continue;
+        }
+        total += static_cast<double>(t.total_bytes);
+        completed += static_cast<double>(std::min(t.downloaded_bytes, t.total_bytes));
+    }
+    if (total == 0) {
+        return any_error ? TaskbarProgressSummary{TaskbarProgressMode::Error, 1, 1}
+                         : TaskbarProgressSummary{};
+    }
+    while (total >= 0x1p64) {
+        total /= 2;
+        completed /= 2;
+    }
+    out.total = static_cast<std::uint64_t>(total);
+    out.completed = static_cast<std::uint64_t>(completed);
+    if (any_error) {
+        out.mode = TaskbarProgressMode::Error;
+    } else if (active) {
+        out.mode = TaskbarProgressMode::Normal;
+    } else if (all_paused) {
+        out.mode = TaskbarProgressMode::Paused;
+    } else {
+        return TaskbarProgressSummary{};
+    }
+    return out;
+}
+
+} // namespace rdm

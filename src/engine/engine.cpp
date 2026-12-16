@@ -1,0 +1,756 @@
+#include "engine/engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+
+#include "base/log.hpp"
+#include "engine/file_naming.hpp"
+#include "http/url.hpp"
+#include "os/paths.hpp"
+
+namespace rdm {
+
+namespace {
+
+std::int64_t NowEpochSec() noexcept {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+} // namespace
+
+Engine::Engine(std::filesystem::path state_dir, std::unique_ptr<IoContext> io,
+               std::size_t buffer_pool_bytes, AppSettings settings)
+    : state_dir_(std::move(state_dir)),
+      io_(std::move(io)),
+      dns_(*io_),
+      pool_(buffer_pool_bytes),
+      probe_pool_(*io_, dns_),
+      global_limiter_(settings.global_speed_limit_bps),
+      scheduler_(DefaultClock()),
+      settings_(std::move(settings)),
+      queue_(settings_.max_concurrent_downloads) {
+    scheduler_.Configure(settings_.scheduler);
+    snapshot_ = std::make_shared<EngineSnapshot>();
+}
+
+Engine::~Engine() noexcept {
+    Stop();
+}
+
+Result<std::unique_ptr<Engine>> Engine::Create(std::filesystem::path state_dir,
+                                               EngineOptions opts) {
+    auto io = IoContext::Create(opts.io_workers);
+    if (!io.has_value()) {
+        return std::unexpected(io.error());
+    }
+
+    const std::filesystem::path dl_dir = opts.default_download_dir.empty()
+                                             ? DefaultDownloadDirectory()
+                                             : opts.default_download_dir;
+    AppSettings settings = AppSettings::Defaults(dl_dir);
+    if (opts.load_persisted_state) {
+        auto s_res = LoadSettings(state_dir / L"settings.json", dl_dir);
+        if (s_res.has_value()) {
+            settings = std::move(*s_res);
+        }
+    }
+
+    auto eng = std::unique_ptr<Engine>(
+        new Engine(std::move(state_dir), std::move(*io), opts.buffer_pool_bytes,
+                   std::move(settings)));
+
+    if (opts.load_persisted_state) {
+        auto lib_res = LoadLibrary(eng->state_dir_ / L"downloads.json");
+        if (lib_res.has_value()) {
+            DownloadId max_id = 0;
+            for (auto& rec : *lib_res) {
+                max_id = std::max(max_id, rec.id);
+                const DownloadId id = rec.id;
+                ManagedItem loaded_item;
+                loaded_item.record = std::move(rec);
+                eng->items_.emplace(id, std::move(loaded_item));
+            }
+            eng->next_id_ = max_id + 1;
+        }
+    }
+
+    eng->RebuildSnapshot(false);
+    eng->ArmPeriodicTick();
+    return eng;
+}
+
+void Engine::Stop() noexcept {
+    bool expected = false;
+    if (!stopping_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    std::vector<std::shared_ptr<DownloadTask>> active_tasks;
+    {
+        std::scoped_lock lock(mutex_);
+        if (tick_op_) {
+            tick_op_->cancelled.store(true, std::memory_order_release);
+        }
+        for (auto& [id, item] : items_) {
+            if (item.task) {
+                active_tasks.push_back(item.task);
+            }
+        }
+    }
+    for (auto& t : active_tasks) {
+        t->Pause();
+    }
+    {
+        std::scoped_lock lock(mutex_);
+        for (auto& [id, item] : items_) {
+            if (item.task) {
+                const auto snap = item.task->Snapshot();
+                item.record.state = snap.state;
+                item.record.downloaded_bytes = snap.downloaded_bytes;
+                item.record.total_size = snap.total_size;
+                item.record.part_path = snap.part_path;
+                item.record.final_path = snap.final_path;
+                if (!snap.filename.empty()) {
+                    item.record.filename = snap.filename;
+                }
+                item.task.reset();
+            }
+        }
+    }
+    SaveLibraryNow();
+    probe_pool_.Clear();
+    if (io_) {
+        io_->Stop();
+    }
+}
+
+void Engine::SetWakeCallback(WakeCallback cb) {
+    std::scoped_lock lock(mutex_);
+    wake_cb_ = std::move(cb);
+}
+
+void Engine::SetCompletionCallback(CompletionCallback cb) {
+    std::scoped_lock lock(mutex_);
+    completion_cb_ = std::move(cb);
+}
+
+void Engine::SetPostActionCallback(PostActionCallback cb) {
+    std::scoped_lock lock(mutex_);
+    post_action_cb_ = std::move(cb);
+}
+
+Result<DownloadId> Engine::AddDownload(AddDownloadRequest req) {
+    auto parsed = Url::Parse(req.url);
+    if (!parsed.has_value()) {
+        return std::unexpected(parsed.error());
+    }
+
+    std::shared_ptr<DownloadTask> task_to_start;
+    DownloadId id = 0;
+
+    {
+        std::scoped_lock lock(mutex_);
+        id = next_id_++;
+
+        std::string name = req.filename.empty() ? parsed->SuggestedFilename() : req.filename;
+        name = SanitizeFilename(name);
+        const std::string cat =
+            req.category.empty() ? settings_.CategorizeFilename(name) : req.category;
+        const std::filesystem::path save_dir =
+            req.save_dir.empty() ? settings_.SaveDirForCategory(cat) : req.save_dir;
+
+        DownloadRecord rec;
+        rec.id = id;
+        rec.url = req.url;
+        rec.mirrors = req.mirrors;
+        rec.filename = name;
+        rec.category = cat;
+        rec.save_dir = save_dir;
+        rec.state = req.start_immediately ? TaskState::Starting : TaskState::Queued;
+        rec.priority = req.priority;
+        rec.max_connections = req.max_connections > 0
+                                  ? std::clamp(req.max_connections, 1U, 32U)
+                                  : settings_.default_connections_per_download;
+        rec.speed_limit_bps = req.speed_limit_bps;
+        rec.checksum = req.checksum;
+        rec.referer = req.referer;
+        rec.cookies = req.cookies;
+        rec.added_at_epoch_sec = NowEpochSec();
+        rec.last_try_epoch_sec = rec.added_at_epoch_sec;
+
+        ManagedItem item;
+        item.record = std::move(rec);
+        item.proxy_override = req.proxy_override;
+        item.tls_override = std::move(req.tls_override);
+        item.username = std::move(req.username);
+        item.password = std::move(req.password);
+        item.extra_headers = std::move(req.extra_headers);
+        item.null_sink = req.null_sink;
+
+        if (req.start_immediately) {
+            DownloadConfig cfg;
+            cfg.url = item.record.url;
+            cfg.mirrors = item.record.mirrors;
+            cfg.output_dir = item.record.save_dir;
+            cfg.preferred_filename = req.filename;
+            cfg.max_connections = item.record.max_connections;
+            cfg.speed_limit_bps = item.record.speed_limit_bps;
+            cfg.global_limiter = &global_limiter_;
+            cfg.proxy = item.proxy_override.value_or(settings_.proxy);
+            cfg.tls = item.tls_override;
+            cfg.tls.check_revocation = settings_.check_revocation;
+            cfg.referer = item.record.referer;
+            cfg.cookies = item.record.cookies;
+            cfg.username = item.username;
+            cfg.password = item.password;
+            cfg.extra_headers = item.extra_headers;
+            cfg.expected_checksum = item.record.checksum;
+            cfg.null_sink = item.null_sink;
+            item.task = DownloadTask::Create(*io_, dns_, pool_, std::move(cfg));
+            task_to_start = item.task;
+        } else {
+            queue_.Enqueue(id, item.record.priority);
+        }
+
+        items_.emplace(id, std::move(item));
+        library_dirty_ = true;
+    }
+
+    if (task_to_start) {
+        LaunchItemTask(id, task_to_start);
+    }
+    RebuildSnapshot(true);
+    return id;
+}
+
+void Engine::LaunchItemTask(DownloadId id, const std::shared_ptr<DownloadTask>& task) {
+    task->Start([this, id](Result<std::filesystem::path> res) { OnTaskDone(id, std::move(res)); });
+}
+
+void Engine::OnTaskDone(DownloadId id, Result<std::filesystem::path> res) {
+    if (stopping_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    CompletionCallback cb;
+    std::vector<std::pair<DownloadId, std::shared_ptr<DownloadTask>>> to_start;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it != items_.end()) {
+            auto& item = it->second;
+            if (item.task) {
+                const auto snap = item.task->Snapshot();
+                item.record.downloaded_bytes = snap.downloaded_bytes;
+                item.record.total_size = snap.total_size;
+                item.record.part_path = snap.part_path;
+                if (!snap.filename.empty()) {
+                    item.record.filename = snap.filename;
+                }
+            }
+            if (res.has_value()) {
+                item.record.state = TaskState::Completed;
+                item.record.final_path = *res;
+                item.record.completed_at_epoch_sec = NowEpochSec();
+                item.record.error_message.clear();
+                item.task.reset();
+            } else if (res.error().code == ErrorCode::Cancelled) {
+                if (item.record.state != TaskState::Paused) {
+                    item.record.state = TaskState::Cancelled;
+                }
+            } else {
+                item.record.state = TaskState::Failed;
+                item.record.error_message = res.error().message;
+            }
+            library_dirty_ = true;
+        }
+        cb = completion_cb_;
+        if (queue_running_) {
+            PumpQueueLocked(to_start);
+        }
+    }
+
+    for (auto& [qid, qtask] : to_start) {
+        LaunchItemTask(qid, qtask);
+    }
+    RebuildSnapshot(true);
+    if (cb) {
+        cb(id, std::move(res));
+    }
+}
+
+Result<void> Engine::Pause(DownloadId id) {
+    std::shared_ptr<DownloadTask> task;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        queue_.Remove(id);
+        it->second.record.state = TaskState::Paused;
+        task = it->second.task;
+        library_dirty_ = true;
+    }
+    if (task) {
+        task->Pause();
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it != items_.end() && it->second.task) {
+            const auto snap = it->second.task->Snapshot();
+            it->second.record.downloaded_bytes = snap.downloaded_bytes;
+            it->second.record.total_size = snap.total_size;
+            it->second.record.part_path = snap.part_path;
+        }
+    }
+    RebuildSnapshot(true);
+    return {};
+}
+
+Result<void> Engine::Resume(DownloadId id) {
+    std::shared_ptr<DownloadTask> task_to_start;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        auto& item = it->second;
+        if (item.record.state == TaskState::Completed) {
+            return {};
+        }
+        item.record.last_try_epoch_sec = NowEpochSec();
+        item.record.error_message.clear();
+        item.record.state = TaskState::Starting;
+
+        if (!item.task) {
+            DownloadConfig cfg;
+            cfg.url = item.record.url;
+            cfg.mirrors = item.record.mirrors;
+            cfg.output_dir = item.record.save_dir;
+            cfg.preferred_filename = item.record.filename;
+            cfg.resume_part_path = item.record.part_path;
+            cfg.max_connections = item.record.max_connections;
+            cfg.speed_limit_bps = item.record.speed_limit_bps;
+            cfg.global_limiter = &global_limiter_;
+            cfg.proxy = item.proxy_override.value_or(settings_.proxy);
+            cfg.tls = item.tls_override;
+            cfg.tls.check_revocation = settings_.check_revocation;
+            cfg.referer = item.record.referer;
+            cfg.cookies = item.record.cookies;
+            cfg.username = item.username;
+            cfg.password = item.password;
+            cfg.extra_headers = item.extra_headers;
+            cfg.expected_checksum = item.record.checksum;
+            cfg.null_sink = item.null_sink;
+            item.task = DownloadTask::Create(*io_, dns_, pool_, std::move(cfg));
+        }
+        task_to_start = item.task;
+        library_dirty_ = true;
+    }
+    LaunchItemTask(id, task_to_start);
+    RebuildSnapshot(true);
+    return {};
+}
+
+Result<void> Engine::Cancel(DownloadId id, bool delete_files) {
+    std::shared_ptr<DownloadTask> task;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        queue_.Remove(id);
+        it->second.record.state = TaskState::Cancelled;
+        task = it->second.task;
+        library_dirty_ = true;
+    }
+    if (task) {
+        task->Cancel(delete_files);
+    }
+    RebuildSnapshot(true);
+    return {};
+}
+
+Result<void> Engine::Remove(DownloadId id, bool delete_files) {
+    std::shared_ptr<DownloadTask> task;
+    std::filesystem::path part_path;
+    std::filesystem::path final_path;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        queue_.Remove(id);
+        subscribed_ids_.erase(id);
+        task = it->second.task;
+        part_path = it->second.record.part_path;
+        final_path = it->second.record.final_path;
+        items_.erase(it);
+        library_dirty_ = true;
+    }
+    if (task) {
+        task->Cancel(delete_files);
+    } else if (delete_files) {
+        std::error_code ec;
+        if (!part_path.empty()) {
+            std::filesystem::remove(part_path, ec);
+            std::filesystem::path ctl = part_path;
+            ctl += L".ctl";
+            std::filesystem::remove(ctl, ec);
+        }
+        if (!final_path.empty()) {
+            std::filesystem::remove(final_path, ec);
+        }
+    }
+    RebuildSnapshot(true);
+    return {};
+}
+
+Result<void> Engine::RefreshUrl(DownloadId id, std::string new_url) {
+    std::shared_ptr<DownloadTask> task;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        auto parsed = Url::Parse(new_url);
+        if (!parsed.has_value()) {
+            return std::unexpected(parsed.error());
+        }
+        it->second.record.url = new_url;
+        task = it->second.task;
+        library_dirty_ = true;
+    }
+    if (task) {
+        return task->RefreshUrl(std::move(new_url));
+    }
+    return {};
+}
+
+Result<void> Engine::SetDownloadSpeedLimit(DownloadId id, std::uint64_t bps) {
+    std::scoped_lock lock(mutex_);
+    const auto it = items_.find(id);
+    if (it == items_.end()) {
+        return MakeError(ErrorCode::NotFound, "Download ID not found");
+    }
+    it->second.record.speed_limit_bps = bps;
+    if (it->second.task) {
+        it->second.task->SetSpeedLimit(bps);
+    }
+    library_dirty_ = true;
+    return {};
+}
+
+Result<void> Engine::SetDownloadMaxConnections(DownloadId id, std::uint32_t conns) {
+    std::scoped_lock lock(mutex_);
+    const auto it = items_.find(id);
+    if (it == items_.end()) {
+        return MakeError(ErrorCode::NotFound, "Download ID not found");
+    }
+    it->second.record.max_connections = std::clamp(conns, 1U, 32U);
+    if (it->second.task) {
+        it->second.task->SetMaxConnections(conns);
+    }
+    library_dirty_ = true;
+    return {};
+}
+
+void Engine::PauseAll() {
+    std::vector<DownloadId> active;
+    {
+        std::scoped_lock lock(mutex_);
+        queue_running_ = false;
+        for (const auto& [id, item] : items_) {
+            if (item.record.state == TaskState::Downloading ||
+                item.record.state == TaskState::Starting) {
+                active.push_back(id);
+            }
+        }
+    }
+    for (const auto id : active) {
+        (void)Pause(id);
+    }
+}
+
+void Engine::StartQueue() {
+    std::vector<std::pair<DownloadId, std::shared_ptr<DownloadTask>>> to_start;
+    {
+        std::scoped_lock lock(mutex_);
+        queue_running_ = true;
+        for (const auto& [id, item] : items_) {
+            if (item.record.state == TaskState::Queued) {
+                queue_.Enqueue(id, item.record.priority);
+            }
+        }
+        PumpQueueLocked(to_start);
+    }
+    for (auto& [id, task] : to_start) {
+        LaunchItemTask(id, task);
+    }
+    RebuildSnapshot(true);
+}
+
+void Engine::StopQueue() {
+    PauseAll();
+    RebuildSnapshot(true);
+}
+
+void Engine::DeleteCompleted() {
+    {
+        std::scoped_lock lock(mutex_);
+        std::erase_if(items_, [](const auto& kv) {
+            return kv.second.record.state == TaskState::Completed;
+        });
+        library_dirty_ = true;
+    }
+    RebuildSnapshot(true);
+}
+
+void Engine::PumpQueueLocked(
+    std::vector<std::pair<DownloadId, std::shared_ptr<DownloadTask>>>& to_start) {
+    std::uint32_t active = 0;
+    for (const auto& [id, item] : items_) {
+        if (item.record.state == TaskState::Downloading ||
+            item.record.state == TaskState::Starting || item.record.state == TaskState::Verifying) {
+            ++active;
+        }
+    }
+    const auto selected = queue_.SelectToStart(active);
+    for (const auto id : selected) {
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            continue;
+        }
+        auto& item = it->second;
+        item.record.state = TaskState::Starting;
+        item.record.last_try_epoch_sec = NowEpochSec();
+        if (!item.task) {
+            DownloadConfig cfg;
+            cfg.url = item.record.url;
+            cfg.mirrors = item.record.mirrors;
+            cfg.output_dir = item.record.save_dir;
+            cfg.preferred_filename = item.record.filename;
+            cfg.resume_part_path = item.record.part_path;
+            cfg.max_connections = item.record.max_connections;
+            cfg.speed_limit_bps = item.record.speed_limit_bps;
+            cfg.global_limiter = &global_limiter_;
+            cfg.proxy = item.proxy_override.value_or(settings_.proxy);
+            cfg.tls = item.tls_override;
+            cfg.tls.check_revocation = settings_.check_revocation;
+            cfg.referer = item.record.referer;
+            cfg.cookies = item.record.cookies;
+            cfg.username = item.username;
+            cfg.password = item.password;
+            cfg.extra_headers = item.extra_headers;
+            cfg.expected_checksum = item.record.checksum;
+            cfg.null_sink = item.null_sink;
+            item.task = DownloadTask::Create(*io_, dns_, pool_, std::move(cfg));
+        }
+        to_start.emplace_back(id, item.task);
+        library_dirty_ = true;
+    }
+}
+
+void Engine::SubscribeDetail(DownloadId id, bool subscribe) {
+    std::scoped_lock lock(mutex_);
+    if (subscribe) {
+        subscribed_ids_.insert(id);
+    } else {
+        subscribed_ids_.erase(id);
+    }
+}
+
+void Engine::ProbeUrl(std::string url, TlsConfig tls, std::function<void(Result<ProbeResult>)> cb) {
+    DownloadConfig cfg;
+    cfg.url = std::move(url);
+    cfg.tls = std::move(tls);
+    {
+        std::scoped_lock lock(mutex_);
+        cfg.proxy = settings_.proxy;
+        cfg.tls.check_revocation = settings_.check_revocation;
+    }
+    DownloadTask::Probe(*io_, probe_pool_, cfg, std::move(cb));
+}
+
+AppSettings Engine::Settings() const {
+    std::scoped_lock lock(mutex_);
+    return settings_;
+}
+
+Result<void> Engine::UpdateSettings(AppSettings next) {
+    {
+        std::scoped_lock lock(mutex_);
+        settings_ = std::move(next);
+        global_limiter_.SetRate(settings_.global_speed_limit_bps);
+        queue_.SetMaxConcurrent(settings_.max_concurrent_downloads);
+        scheduler_.Configure(settings_.scheduler);
+    }
+    return SaveSettingsAtomic(state_dir_ / L"settings.json", settings_);
+}
+
+std::shared_ptr<const EngineSnapshot> Engine::Snapshot() const {
+    std::scoped_lock lock(mutex_);
+    return snapshot_;
+}
+
+void Engine::RebuildSnapshot(bool force_notify) {
+    auto next = std::make_shared<EngineSnapshot>();
+    WakeCallback wake;
+    bool should_wake = false;
+    std::filesystem::path disk_probe;
+
+    {
+        std::scoped_lock lock(mutex_);
+        next->seq = snapshot_seq_++;
+        next->queue_running = queue_running_;
+        disk_probe = settings_.default_save_dir;
+
+        for (const auto& [id, item] : items_) {
+            DownloadItemSnapshot s;
+            s.id = id;
+            s.url = item.record.url;
+            s.filename = item.record.filename;
+            s.category = item.record.category;
+            s.save_dir = item.record.save_dir;
+            s.part_path = item.record.part_path;
+            s.final_path = item.record.final_path;
+            s.state = item.record.state;
+            s.priority = item.record.priority;
+            s.total_size = item.record.total_size;
+            s.downloaded_bytes = item.record.downloaded_bytes;
+            s.max_connections = item.record.max_connections;
+            s.speed_limit_bps = item.record.speed_limit_bps;
+            s.added_at_epoch_sec = item.record.added_at_epoch_sec;
+            s.completed_at_epoch_sec = item.record.completed_at_epoch_sec;
+            s.last_try_epoch_sec = item.record.last_try_epoch_sec;
+            s.error_message = item.record.error_message;
+
+            if (item.task) {
+                const auto ts = item.task->Snapshot();
+                s.state = ts.state;
+                if (!ts.filename.empty()) {
+                    s.filename = ts.filename;
+                }
+                s.part_path = ts.part_path;
+                s.final_path = ts.final_path;
+                s.total_size = ts.total_size;
+                s.downloaded_bytes = ts.downloaded_bytes;
+                s.speed_bps = ts.speed_bps;
+                s.eta_seconds = ts.eta_seconds;
+                s.resumable = ts.resumable;
+                s.active_connections = ts.active_connections;
+                s.max_connections = ts.max_connections;
+                if (ts.last_error.has_value()) {
+                    s.error_message = ts.last_error->message;
+                }
+                if (subscribed_ids_.contains(id)) {
+                    s.segments = ts.segments;
+                }
+            }
+
+            if (s.state == TaskState::Downloading || s.state == TaskState::Starting ||
+                s.state == TaskState::Verifying) {
+                ++next->active_count;
+                next->total_speed_bps += s.speed_bps;
+            } else if (s.state == TaskState::Queued) {
+                ++next->queued_count;
+            }
+            next->items.push_back(std::move(s));
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (force_notify || now - last_wake_ >= std::chrono::milliseconds(100)) {
+            last_wake_ = now;
+            wake = wake_cb_;
+            should_wake = static_cast<bool>(wake);
+        }
+        snapshot_ = next;
+    }
+
+    if (const auto disk = QueryDiskSpace(disk_probe)) {
+        next->free_disk_bytes = disk->available_bytes;
+    }
+    if (should_wake) {
+        wake();
+    }
+}
+
+void Engine::SaveLibraryNow() {
+    std::vector<DownloadRecord> recs;
+    {
+        std::scoped_lock lock(mutex_);
+        recs.reserve(items_.size());
+        for (const auto& [id, item] : items_) {
+            recs.push_back(item.record);
+        }
+        library_dirty_ = false;
+        last_save_ = std::chrono::steady_clock::now();
+    }
+    (void)SaveLibraryAtomic(state_dir_ / L"downloads.json", recs);
+}
+
+void Engine::ArmPeriodicTick() {
+    if (stopping_.load(std::memory_order_acquire)) {
+        return;
+    }
+    tick_op_ = std::make_shared<IoOp>();
+    tick_op_->user_data = this;
+    tick_op_->owner_ref = tick_op_;
+    tick_op_->complete = [](IoOp* op, DWORD, DWORD) {
+        auto* eng = static_cast<Engine*>(op->user_data);
+        if (eng->stopping_.load(std::memory_order_acquire)) {
+            return;
+        }
+        bool has_active = false;
+        bool need_save = false;
+        SchedulerDecision sched_dec;
+        PostActionCallback post_cb;
+        std::string post_cmd;
+        {
+            std::scoped_lock lock(eng->mutex_);
+            std::size_t active = 0;
+            std::size_t queued = 0;
+            for (const auto& [id, item] : eng->items_) {
+                if (item.record.state == TaskState::Downloading ||
+                    item.record.state == TaskState::Starting) {
+                    ++active;
+                } else if (item.record.state == TaskState::Queued) {
+                    ++queued;
+                }
+            }
+            has_active = (active > 0);
+            if (eng->library_dirty_ &&
+                std::chrono::steady_clock::now() - eng->last_save_ >= std::chrono::seconds(1)) {
+                need_save = true;
+            }
+            sched_dec = eng->scheduler_.Evaluate(active, queued);
+            post_cb = eng->post_action_cb_;
+            post_cmd = eng->settings_.scheduler.post_command;
+        }
+
+        if (sched_dec.start_queue) {
+            eng->StartQueue();
+        } else if (sched_dec.stop_queue) {
+            eng->StopQueue();
+        }
+        if (sched_dec.post_action != PostQueueAction::None && post_cb) {
+            post_cb(sched_dec.post_action, post_cmd);
+        }
+        if (need_save) {
+            eng->SaveLibraryNow();
+        }
+        if (has_active) {
+            eng->RebuildSnapshot(false);
+        }
+        eng->ArmPeriodicTick();
+    };
+    io_->ScheduleAfter(std::chrono::milliseconds(150), tick_op_.get());
+}
+
+} // namespace rdm
