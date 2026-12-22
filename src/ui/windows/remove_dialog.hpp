@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/queue.hpp"
+#include "ui/layout/remove_summary.hpp"
 #include "ui/layout/theme.hpp"
 #include "ui/windows/skia_window_host.hpp"
 #include "ui/windows/ui_fonts.hpp"
@@ -8,6 +9,7 @@
 #include "include/core/SkCanvas.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,8 +22,7 @@ public:
     RemoveDialog(GpuContext& gpu, const UiFonts& fonts, const ThemePalette& palette) noexcept
         : host_(gpu), fonts_(fonts), palette_(palette) {}
 
-    bool Open(HWND owner, bool dark_title_bar, std::vector<DownloadId> ids,
-              std::string summary_label, ConfirmCallback on_confirm);
+    bool Open(HWND owner, bool dark_title_bar, RemoveRequestInfo info, ConfirmCallback on_confirm);
     void Close() noexcept;
     [[nodiscard]] bool IsOpen() const noexcept { return host_.Window().Hwnd() != nullptr; }
 
@@ -30,14 +31,22 @@ public:
 
 private:
     void Layout(float width, float height) noexcept;
+    void Confirm();
+    void Activate(RemoveControl control);
+    void MouseDown(float x, float y);
+    void MouseUp(float x, float y);
+    void Key(std::uint32_t key, bool shift);
+    [[nodiscard]] SkRect ControlRect(RemoveControl control) const noexcept;
+    [[nodiscard]] std::optional<RemoveControl> HitTest(float x, float y) const noexcept;
 
     SkiaWindowHost host_;
     const UiFonts& fonts_;
     ThemePalette palette_;
-    std::vector<DownloadId> ids_;
-    std::string summary_label_;
+    RemoveRequestInfo info_;
     ConfirmCallback on_confirm_;
     bool delete_files_{false};
+    RemoveControl focus_{RemoveControl::Remove};
+    std::optional<RemoveControl> pressed_;
     SkRect check_rect_{SkRect::MakeEmpty()};
     SkRect remove_btn_{SkRect::MakeEmpty()};
     SkRect cancel_btn_{SkRect::MakeEmpty()};

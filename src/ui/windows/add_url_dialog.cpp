@@ -345,8 +345,10 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
 
 void AddUrlDialog::Close() noexcept {
     if (probe_state_) {
-        std::scoped_lock lk(probe_state_->mutex);
-        probe_state_->alive = false;
+        {
+            std::scoped_lock lk(probe_state_->mutex);
+            probe_state_->alive = false;
+        }
         probe_state_.reset();
     }
     host_.Destroy();
@@ -617,12 +619,12 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
         const FileBadgeVisual vis =
             ResolveFileBadge(filename_input_.text, url_input_.text, palette_);
         DrawFileBadge(canvas, preview_rect_.centerX(), preview_rect_.top() + 12.0F, vis,
-                      fonts_.ui_bold, palette_);
+                      fonts_.ui, palette_);
 
         const float text_top = preview_rect_.top() + 64.0F;
         const std::string size_label =
             probe_size_text_.empty() ? "Ready" : probe_size_text_;
-        DrawTextBox(canvas, size_label, fonts_.ui_bold, palette_.text_primary,
+        DrawTextBox(canvas, size_label, fonts_.ui, palette_.text_primary,
                     SkRect::MakeLTRB(preview_rect_.left() + 6.0F, text_top,
                                      preview_rect_.right() - 6.0F, text_top + 18.0F),
                     TextAlign::Center, true);

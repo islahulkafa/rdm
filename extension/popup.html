@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rapid Download Manager</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <img src="icons/icon16.png" width="16" height="16" alt="">
+      <div class="brand-text">
+        <div class="title">Rapid Download Manager</div>
+        <div class="status-line">
+          <span id="statusDot" class="dot"></span>
+          <span id="statusText">Checking host...</span>
+        </div>
+      </div>
+    </div>
+    <button id="openRdmBtn" class="btn secondary" type="button">Open RDM</button>
+  </header>
+
+  <main class="body">
+    <label class="switch-row">
+      <span class="switch-label">Capture browser downloads</span>
+      <input id="captureToggle" type="checkbox">
+    </label>
+
+    <label id="bypassRow" class="switch-row" hidden>
+      <span id="bypassLabel" class="switch-label">Bypass this site</span>
+      <input id="bypassToggle" type="checkbox">
+    </label>
+
+    <div class="actions">
+      <button id="collectBtn" class="btn primary full" type="button">Download all links on page</button>
+    </div>
+
+    <div id="feedback" class="feedback" hidden></div>
+
+    <details id="filtersPanel" class="filters">
+      <summary>Capture filters</summary>
+      <div class="filters-body">
+        <label class="field">
+          <span>Minimum size (KiB, 0 = all)</span>
+          <input id="minSizeInput" type="number" min="0" step="1" value="0">
+        </label>
+
+        <label class="field">
+          <span>Extension filter</span>
+          <select id="extModeSelect">
+            <option value="all">All file types</option>
+            <option value="allow">Only listed extensions</option>
+            <option value="block">Exclude listed extensions</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Extensions (comma-separated)</span>
+          <input id="extListInput" type="text" placeholder="zip, exe, mp4, pdf">
+        </label>
+
+        <div class="field">
+          <span>Bypassed sites</span>
+          <div id="bypassedList" class="bypass-list"></div>
+        </div>
+      </div>
+    </details>
+  </main>
+
+  <script src="filters.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

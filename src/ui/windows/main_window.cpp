@@ -53,6 +53,21 @@ constexpr std::uint32_t kCtxExit = 116;
 constexpr std::uint32_t kCtxToggleSidebar = 117;
 constexpr std::uint32_t kCtxToggleSearch = 118;
 constexpr std::uint32_t kCtxResetColumns = 119;
+constexpr std::uint32_t kCtxBatchAdd = 120;
+constexpr std::uint32_t kCtxImportUrls = 121;
+constexpr std::uint32_t kCtxExportUrls = 122;
+constexpr std::uint32_t kCtxProperties = 123;
+constexpr std::uint32_t kCtxPriorityHigh = 124;
+constexpr std::uint32_t kCtxPriorityNormal = 125;
+constexpr std::uint32_t kCtxPriorityLow = 126;
+constexpr std::uint32_t kCtxMoveQueueTop = 127;
+constexpr std::uint32_t kCtxSpeedToggle = 128;
+constexpr std::uint32_t kCtxSpeedUnlimited = 129;
+constexpr std::uint32_t kCtxSpeed512K = 130;
+constexpr std::uint32_t kCtxSpeed1M = 131;
+constexpr std::uint32_t kCtxSpeed2M = 132;
+constexpr std::uint32_t kCtxSpeed5M = 133;
+constexpr std::uint32_t kCtxSpeed10M = 134;
 
 constexpr std::array<const char*, kTableColumnCount> kColumnHeaders{
     "File Name", "Q", "Size", "Status", "Time left", "Transfer rate", "Last Try Date", "Save to"};
@@ -90,6 +105,12 @@ constexpr std::array<const char*, kTableColumnCount> kColumnHeaders{
 [[nodiscard]] std::string StatusTextFor(const DownloadItemSnapshot& item) {
     switch (item.state) {
     case TaskState::Queued:
+        if (item.priority == DownloadPriority::High) {
+            return "Queued (High)";
+        }
+        if (item.priority == DownloadPriority::Low) {
+            return "Queued (Low)";
+        }
         return "Queued";
     case TaskState::Starting:
         return "Connecting...";
@@ -329,6 +350,15 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
             return;
         }
 
+        if (context_menu_open_ && context_menu_rect_.contains(x, y)) {
+            hovered_row_.reset();
+            hovered_sidebar_.reset();
+            hovered_toolbar_id_.reset();
+            host_.Window().CancelHoverTimer();
+            host_.RequestRedraw();
+            return;
+        }
+
         hovered_menu_bar_idx_.reset();
         if (menu_bar_rect_.contains(x, y)) {
             for (std::size_t i = 0; i < menu_bar_items_.size(); ++i) {
@@ -377,11 +407,10 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
         if (new_tb != hovered_toolbar_id_) {
             hovered_toolbar_id_ = new_tb;
-            tooltip_toolbar_id_.reset();
             host_.Window().CancelHoverTimer();
             if (new_tb.has_value()) {
+                tooltip_hover_at_ = std::chrono::steady_clock::now();
                 host_.Window().ScheduleHoverTimer(450);
-                tooltip_toolbar_id_ = new_tb;
             }
         }
 
@@ -465,6 +494,11 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                 context_menu_open_ = false;
                 active_menu_bar_idx_.reset();
                 host_.RequestRedraw();
+                return;
+            }
+
+            if (speed_pane_rect_.contains(x, y)) {
+                OpenSpeedLimiterMenu(speed_pane_rect_.left(), speed_pane_rect_.top());
                 return;
             }
 
@@ -644,7 +678,7 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
     };
     cb.on_key = [this, get_clip, set_clip](std::uint32_t vk, bool down, bool ctrl, bool shift,
-                                           bool) {
+                                           bool alt) {
         if (!down) {
             return;
         }
@@ -656,6 +690,19 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
         if (ctrl && (vk == 'N' || vk == 'n')) {
             DispatchToolbarAction(kTbAddUrl);
+            return;
+        }
+        if (ctrl && (vk == 'B' || vk == 'b')) {
+            if (actions_.on_open_batch) {
+                actions_.on_open_batch();
+            }
+            return;
+        }
+        if (alt && vk == VK_RETURN && !selected_ids_.empty()) {
+            const auto sel = SelectedIds();
+            if (!sel.empty() && actions_.on_open_properties) {
+                actions_.on_open_properties(sel.front());
+            }
             return;
         }
         if (ctrl && (vk == 'F' || vk == 'f')) {
@@ -1173,8 +1220,10 @@ void MainWindow::OpenMenuBarDropdown(std::size_t menu_idx) {
         context_menu_items_ = {
             {"Add new download...  Ctrl+N", IconId::Plus, kCtxAddUrl, false, false, false, false,
              {}, {}},
-            {"Show Progress Window", IconId::Activity, kCtxOpenProgress, false, false, false, false,
-             {}, {}},
+            {"Add batch download...  Ctrl+B", IconId::Layers, kCtxBatchAdd, false, false, false,
+             false, {}, {}},
+            {"Import URLs...", IconId::Folder, kCtxImportUrls, false, false, false, false, {}, {}},
+            {"Export URLs...", IconId::Copy, kCtxExportUrls, false, false, false, false, {}, {}},
             {"", std::nullopt, 0, true, false, false, false, {}, {}},
             {"Exit", std::nullopt, kCtxExit, false, false, false, false, {}, {}},
         };
@@ -1185,11 +1234,14 @@ void MainWindow::OpenMenuBarDropdown(std::size_t menu_idx) {
             {"Open Containing Folder", IconId::Folder, kCtxOpenFolder, false, false, false, false,
              {}, {}},
             {"Copy URL", IconId::Copy, kCtxCopyUrl, false, false, false, false, {}, {}},
+            {"Properties...  Alt+Enter", IconId::Info, kCtxProperties, false, false, false, false,
+             {}, {}},
             {"", std::nullopt, 0, true, false, false, false, {}, {}},
             {"Remove...  Del", IconId::Trash, kCtxRemove, false, true, false, false, {}, {}},
         };
         break;
-    case 2: // Downloads
+    case 2: { // Downloads
+        const std::uint64_t cur_lim = engine_.Settings().global_speed_limit_bps;
         context_menu_items_ = {
             {"Resume", IconId::CircleDown, kCtxResume, false, false, false, false, {}, {}},
             {"Stop", IconId::CircleStop, kCtxPause, false, false, false, false, {}, {}},
@@ -1200,10 +1252,14 @@ void MainWindow::OpenMenuBarDropdown(std::size_t menu_idx) {
             {"Start Queue", IconId::QueueStart, kCtxStartQueue, false, false, false, false, {}, {}},
             {"Stop Queue", IconId::QueueStop, kCtxStopQueue, false, false, false, false, {}, {}},
             {"", std::nullopt, 0, true, false, false, false, {}, {}},
+            {cur_lim > 0ULL ? "Turn Off Speed Limiter" : "Turn On Speed Limiter",
+             IconId::SpeedLimit, kCtxSpeedToggle, false, false, true, cur_lim > 0ULL, {}, {}},
+            {"", std::nullopt, 0, true, false, false, false, {}, {}},
             {"Scheduler...", IconId::Clock, kCtxScheduler, false, false, false, false, {}, {}},
             {"Options...", IconId::Settings, kCtxOptions, false, false, false, false, {}, {}},
         };
         break;
+    }
     case 3: // View
         context_menu_items_ = {
             {"Categories Panel", std::nullopt, kCtxToggleSidebar, false, false, true,
@@ -1267,18 +1323,60 @@ void MainWindow::ApplyRowSelectionClick(std::size_t row_idx, bool ctrl, bool shi
     UpdateToolbarEnablement();
 }
 
+void MainWindow::OpenSpeedLimiterMenu(float x, float y) {
+    const std::uint64_t cur_lim = engine_.Settings().global_speed_limit_bps;
+    context_menu_items_ = {
+        {cur_lim > 0ULL ? "Turn Off Speed Limiter" : "Turn On Speed Limiter", IconId::SpeedLimit,
+         kCtxSpeedToggle, false, false, true, cur_lim > 0ULL, {}, {}},
+        {"", std::nullopt, 0, true, false, false, false, {}, {}},
+        {"Unlimited", std::nullopt, kCtxSpeedUnlimited, false, false, true, cur_lim == 0ULL, {}, {}},
+        {"512 KiB/s", std::nullopt, kCtxSpeed512K, false, false, true, cur_lim == 524288ULL, {}, {}},
+        {"1 MiB/s", std::nullopt, kCtxSpeed1M, false, false, true, cur_lim == 1048576ULL, {}, {}},
+        {"2 MiB/s", std::nullopt, kCtxSpeed2M, false, false, true, cur_lim == 2097152ULL, {}, {}},
+        {"5 MiB/s", std::nullopt, kCtxSpeed5M, false, false, true, cur_lim == 5242880ULL, {}, {}},
+        {"10 MiB/s", std::nullopt, kCtxSpeed10M, false, false, true, cur_lim == 10485760ULL, {},
+         {}},
+    };
+    LayoutContextMenu(context_menu_items_, context_menu_rect_, x, y - 210.0F, host_.LogicalWidth(),
+                      host_.LogicalHeight(), fonts_.ui, 180.0F);
+    active_menu_bar_idx_.reset();
+    context_menu_open_ = true;
+    host_.RequestRedraw();
+}
+
 void MainWindow::OpenContextMenuAt(float x, float y) {
     if (selected_ids_.empty()) {
         return;
     }
+    const auto sel = SelectedIds();
+    const DownloadItemSnapshot* first = nullptr;
+    if (!sel.empty()) {
+        for (const auto& row : filtered_rows_) {
+            if (row.id == sel.front()) {
+                first = &row;
+                break;
+            }
+        }
+    }
+    const auto prio = first != nullptr ? first->priority : DownloadPriority::Normal;
     context_menu_items_ = {
         {"Open File", IconId::FileText, kCtxOpenFile, false, false, false, false, {}, {}},
         {"Open Containing Folder", IconId::Folder, kCtxOpenFolder, false, false, false, false, {}, {}},
         {"Progress Window...", IconId::Activity, kCtxOpenProgress, false, false, false, false, {}, {}},
+        {"Properties...  Alt+Enter", IconId::Info, kCtxProperties, false, false, false, false, {}, {}},
         {"", std::nullopt, 0, true, false, false, false, {}, {}},
         {"Resume", IconId::CircleDown, kCtxResume, false, false, false, false, {}, {}},
         {"Stop", IconId::CircleStop, kCtxPause, false, false, false, false, {}, {}},
         {"Copy URL", IconId::Copy, kCtxCopyUrl, false, false, false, false, {}, {}},
+        {"", std::nullopt, 0, true, false, false, false, {}, {}},
+        {"Priority: High", std::nullopt, kCtxPriorityHigh, false, false, true,
+         prio == DownloadPriority::High, {}, {}},
+        {"Priority: Normal", std::nullopt, kCtxPriorityNormal, false, false, true,
+         prio == DownloadPriority::Normal, {}, {}},
+        {"Priority: Low", std::nullopt, kCtxPriorityLow, false, false, true,
+         prio == DownloadPriority::Low, {}, {}},
+        {"Move to Top of Queue", IconId::ArrowUp, kCtxMoveQueueTop, false, false, false, false, {},
+         {}},
         {"", std::nullopt, 0, true, false, false, false, {}, {}},
         {"Remove...", IconId::Trash, kCtxRemove, false, true, false, false, {}, {}},
     };
@@ -1304,6 +1402,85 @@ void MainWindow::HandleContextMenuCommand(std::uint32_t cmd) {
     case kCtxAddUrl:
         DispatchToolbarAction(kTbAddUrl);
         break;
+    case kCtxBatchAdd:
+        if (actions_.on_open_batch) {
+            actions_.on_open_batch();
+        }
+        break;
+    case kCtxImportUrls:
+        if (actions_.on_import_urls) {
+            actions_.on_import_urls();
+        }
+        break;
+    case kCtxExportUrls:
+        if (actions_.on_export_urls) {
+            actions_.on_export_urls(sel);
+        }
+        break;
+    case kCtxProperties:
+        if (first != nullptr && actions_.on_open_properties) {
+            actions_.on_open_properties(first->id);
+        }
+        break;
+    case kCtxPriorityHigh:
+        for (DownloadId did : sel) {
+            (void)engine_.SetDownloadPriority(did, DownloadPriority::High);
+        }
+        break;
+    case kCtxPriorityNormal:
+        for (DownloadId did : sel) {
+            (void)engine_.SetDownloadPriority(did, DownloadPriority::Normal);
+        }
+        break;
+    case kCtxPriorityLow:
+        for (DownloadId did : sel) {
+            (void)engine_.SetDownloadPriority(did, DownloadPriority::Low);
+        }
+        break;
+    case kCtxMoveQueueTop:
+        if (first != nullptr) {
+            (void)engine_.MoveQueuedToFront(first->id);
+        }
+        break;
+    case kCtxSpeedToggle: {
+        const std::uint64_t cur = engine_.Settings().global_speed_limit_bps;
+        if (cur > 0ULL) {
+            last_speed_limit_bps_ = cur;
+            if (actions_.on_set_speed_limit) {
+                actions_.on_set_speed_limit(0ULL);
+            }
+        } else if (actions_.on_set_speed_limit) {
+            actions_.on_set_speed_limit(last_speed_limit_bps_ > 0ULL ? last_speed_limit_bps_
+                                                                      : 1048576ULL);
+        }
+        break;
+    }
+    case kCtxSpeedUnlimited:
+        if (actions_.on_set_speed_limit) {
+            actions_.on_set_speed_limit(0ULL);
+        }
+        break;
+    case kCtxSpeed512K:
+    case kCtxSpeed1M:
+    case kCtxSpeed2M:
+    case kCtxSpeed5M:
+    case kCtxSpeed10M: {
+        std::uint64_t bps = 1048576ULL;
+        if (cmd == kCtxSpeed512K) {
+            bps = 524288ULL;
+        } else if (cmd == kCtxSpeed2M) {
+            bps = 2097152ULL;
+        } else if (cmd == kCtxSpeed5M) {
+            bps = 5242880ULL;
+        } else if (cmd == kCtxSpeed10M) {
+            bps = 10485760ULL;
+        }
+        last_speed_limit_bps_ = bps;
+        if (actions_.on_set_speed_limit) {
+            actions_.on_set_speed_limit(bps);
+        }
+        break;
+    }
     case kCtxOpenFile:
         if (first != nullptr && first->state == TaskState::Completed) {
             (void)ShellOpenFile(first->final_path);
@@ -1823,25 +2000,41 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         const std::uint32_t qd = snapshot_ ? snapshot_->queued_count : 0U;
         const std::uint64_t spd = snapshot_ ? snapshot_->total_speed_bps : 0ULL;
         const std::uint64_t free_b = snapshot_ ? snapshot_->free_disk_bytes : 0ULL;
+        const std::uint64_t lim_bps = engine_.Settings().global_speed_limit_bps;
         const bool q_on = snapshot_ && snapshot_->queue_running;
 
-        const std::array<std::string, 5> panes{
+        const std::array<std::string, 6> panes{
             std::format("Active: {}", act),
             std::format("Queued: {}", qd),
             std::format("Transfer rate: {}", FormatSpeed(spd)),
             std::format("Queue: {}", q_on ? "Running" : "Stopped"),
+            lim_bps > 0ULL ? std::format("Speed limit: {}", FormatSpeed(lim_bps))
+                           : std::string("Speed limit: Off"),
             std::format("Free disk: {}", free_b > 0ULL ? FormatBytes(free_b) : "--"),
         };
-        const std::array<float, 5> pane_w{92.0F, 92.0F, 178.0F, 128.0F, 180.0F};
+        const std::array<float, 6> pane_w{84.0F, 84.0F, 168.0F, 118.0F, 166.0F, 160.0F};
+        speed_pane_rect_ = SkRect::MakeEmpty();
         float sx = 8.0F;
         for (std::size_t i = 0; i < panes.size(); ++i) {
-            const float w = (i + 1U == panes.size()) ? std::max(80.0F, width - sx - 8.0F) : pane_w[i];
+            const float w =
+                (i + 1U == panes.size()) ? std::max(80.0F, width - sx - 8.0F) : pane_w[i];
             if (sx + 20.0F >= width) {
                 break;
             }
-            DrawTextBox(canvas, panes[i], fonts_.caption, palette_.text_secondary,
-                        SkRect::MakeXYWH(sx, status_rect_.top(), w - 8.0F, status_rect_.height()),
-                        TextAlign::Left, true);
+            const SkRect pane_rect =
+                SkRect::MakeXYWH(sx, status_rect_.top(), w - 8.0F, status_rect_.height());
+            if (i == 4U) {
+                speed_pane_rect_ = pane_rect;
+                if (!context_menu_open_ && pane_rect.contains(mouse_x_, mouse_y_)) {
+                    SkPaint hp;
+                    hp.setColor(ToSkColor(palette_.bg_elevated));
+                    canvas->drawRect(pane_rect, hp);
+                }
+            }
+            const ColorRgba pane_col =
+                (i == 4U && lim_bps > 0ULL) ? palette_.accent_primary : palette_.text_secondary;
+            DrawTextBox(canvas, panes[i], fonts_.caption, pane_col, pane_rect, TextAlign::Left,
+                        true);
             sx += w;
             if (i + 1U < panes.size() && sx < width - 8.0F) {
                 canvas->drawLine(std::floor(sx) - 3.5F, status_rect_.top() + 4.0F,
@@ -1863,9 +2056,10 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
                         fonts_.ui, palette_, 1.0F);
     }
 
-    if (tooltip_toolbar_id_.has_value() && !context_menu_open_) {
+    if (hovered_toolbar_id_.has_value() && !context_menu_open_ &&
+        (std::chrono::steady_clock::now() - tooltip_hover_at_) >= std::chrono::milliseconds(450)) {
         for (const auto& tb : toolbar_btns_) {
-            if (tb.id == *tooltip_toolbar_id_ && tb.rect.contains(mouse_x_, mouse_y_)) {
+            if (tb.id == *hovered_toolbar_id_ && tb.rect.contains(mouse_x_, mouse_y_)) {
                 DrawTooltip(canvas, tb.rect, width, height, tb.tooltip, fonts_.caption, palette_,
                             1.0F);
                 break;

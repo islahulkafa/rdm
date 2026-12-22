@@ -50,6 +50,21 @@ TEST(PipeIpcTest, RejectsInvalidAndOversizeFramesAndCommands) {
     EXPECT_EQ(decoded->filename, add_cmd.filename);
     EXPECT_EQ(decoded->referer, add_cmd.referer);
     EXPECT_FALSE(decoded->auto_start);
+
+    rdm::PipeCommand ping_cmd;
+    ping_cmd.kind = rdm::PipeCommand::Kind::Ping;
+    const auto ping_dec = rdm::DecodePipeCommandJson(rdm::EncodePipeCommandJson(ping_cmd));
+    ASSERT_TRUE(ping_dec.has_value());
+    EXPECT_EQ(ping_dec->kind, rdm::PipeCommand::Kind::Ping);
+
+    EXPECT_FALSE(rdm::DecodePipeCommandJson(R"({"cmd":"batch"})").has_value());
+    rdm::PipeCommand batch_cmd;
+    batch_cmd.kind = rdm::PipeCommand::Kind::Batch;
+    batch_cmd.batch_text = "https://example.com/a.zip\nhttps://example.com/b.zip";
+    const auto batch_dec = rdm::DecodePipeCommandJson(rdm::EncodePipeCommandJson(batch_cmd));
+    ASSERT_TRUE(batch_dec.has_value());
+    EXPECT_EQ(batch_dec->kind, rdm::PipeCommand::Kind::Batch);
+    EXPECT_EQ(batch_dec->batch_text, batch_cmd.batch_text);
 }
 
 TEST(PipeIpcTest, RoundTripsCommandsOverUserRestrictedNamedPipe) {

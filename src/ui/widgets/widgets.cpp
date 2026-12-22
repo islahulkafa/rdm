@@ -1002,7 +1002,7 @@ void DrawScrollbar(SkCanvas* canvas, SkRect container_rect, const ScrollState& s
 void LayoutContextMenu(std::vector<ContextMenuItem>& items, SkRect& out_menu_rect, float anchor_x,
                        float anchor_y, float viewport_w, float viewport_h, const SkFont& font,
                        float min_width) {
-    constexpr float kPadY = 3.0F;
+    constexpr float kPadY = 1.0F;
     constexpr float kItemH = 24.0F;
     constexpr float kSepH = 7.0F;
     constexpr float kLeftGutter = 32.0F;
@@ -1032,7 +1032,7 @@ void LayoutContextMenu(std::vector<ContextMenuItem>& items, SkRect& out_menu_rec
             item.rect = SkRect::MakeXYWH(mx, y, menu_w, kSepH);
             y += kSepH;
         } else {
-            item.rect = SkRect::MakeXYWH(mx + 4.0F, y, menu_w - 8.0F, kItemH);
+            item.rect = SkRect::MakeXYWH(mx + 1.0F, y, menu_w - 2.0F, kItemH);
             y += kItemH;
         }
     }
@@ -1067,37 +1067,29 @@ void DrawContextMenu(SkCanvas* canvas, SkRect menu_rect, std::span<const Context
     bg.setColor(ToSkColor(palette.bg_surface));
     canvas->drawRRect(frame, bg);
 
-    SkPaint border;
-    border.setAntiAlias(true);
-    border.setStyle(SkPaint::kStroke_Style);
-    border.setStrokeWidth(1.0F);
-    border.setColor(ToSkColor(palette.border_strong));
-    canvas->drawRRect(frame, border);
-
     for (const auto& item : items) {
         if (item.is_separator) {
             SkPaint sep;
             sep.setColor(ToSkColor(palette.border_subtle));
             const float sy = item.rect.centerY();
-            canvas->drawLine(item.rect.left() + 6.0F, sy, item.rect.right() - 6.0F, sy, sep);
+            canvas->drawLine(item.rect.left() + 1.0F, sy, item.rect.right() - 1.0F, sy, sep);
             continue;
         }
 
         const bool hovered = item.rect.contains(mouse_x, mouse_y);
         if (hovered) {
             SkPaint hover;
-            hover.setAntiAlias(true);
             hover.setColor(item.destructive ? ToSkColor(palette.status_error)
                                             : ToSkColor(palette.bg_selected));
-            canvas->drawRRect(SkRRect::MakeRectXY(item.rect, 2.0F, 2.0F), hover);
+            canvas->drawRect(item.rect, hover);
         }
 
         if (item.checkable) {
             const SkRect check_rect =
-                SkRect::MakeXYWH(item.rect.left() + 8.0F, item.rect.top(),
-                                 item.rect.width() - 16.0F, item.rect.height());
+                SkRect::MakeXYWH(item.rect.left() + 10.0F, item.rect.top(),
+                                 item.rect.width() - 20.0F, item.rect.height());
             DrawCheckbox(canvas, check_rect, item.checked, item.label, font, palette,
-                         item.check_anim.current);
+                         item.checked ? 1.0F : 0.0F);
             continue;
         }
 
@@ -1106,17 +1098,26 @@ void DrawContextMenu(SkCanvas* canvas, SkRect menu_rect, std::span<const Context
                 hovered ? palette.text_on_accent
                         : (item.destructive ? palette.status_error : palette.text_secondary);
             const SkRect icon_box =
-                SkRect::MakeXYWH(item.rect.left() + 8.0F, item.rect.centerY() - 7.0F, 14.0F, 14.0F);
+                SkRect::MakeXYWH(item.rect.left() + 10.0F, item.rect.centerY() - 7.0F, 14.0F, 14.0F);
             DrawIcon(canvas, *item.icon, icon_box, icon_color, 1.5F);
         }
 
-        const SkRect text_r = SkRect::MakeLTRB(item.rect.left() + 30.0F, item.rect.top(),
+        const SkRect text_r = SkRect::MakeLTRB(item.rect.left() + 32.0F, item.rect.top(),
                                                item.rect.right() - 10.0F, item.rect.bottom());
         DrawTextBox(canvas, item.label, font,
                     hovered ? palette.text_on_accent
                             : (item.destructive ? palette.status_error : palette.text_primary),
                     text_r, TextAlign::Left, true);
     }
+
+    SkRect br = menu_rect;
+    br.inset(0.5F, 0.5F);
+    SkPaint border;
+    border.setAntiAlias(true);
+    border.setStyle(SkPaint::kStroke_Style);
+    border.setStrokeWidth(1.0F);
+    border.setColor(ToSkColor(palette.border_strong));
+    canvas->drawRRect(SkRRect::MakeRectXY(br, 2.0F, 2.0F), border);
     canvas->restore();
     if (use_layer) {
         canvas->restore();

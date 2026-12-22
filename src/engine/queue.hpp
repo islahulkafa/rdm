@@ -21,6 +21,8 @@ public:
 
     void Enqueue(DownloadId id, DownloadPriority priority = DownloadPriority::Normal);
     void Remove(DownloadId id);
+    bool SetPriority(DownloadId id, DownloadPriority priority) noexcept;
+    bool MoveToFront(DownloadId id) noexcept;
     [[nodiscard]] std::vector<DownloadId> SelectToStart(std::uint32_t currently_active);
     [[nodiscard]] std::size_t PendingCount() const noexcept { return entries_.size(); }
 
@@ -28,11 +30,11 @@ private:
     struct Entry {
         DownloadId id{0};
         DownloadPriority priority{DownloadPriority::Normal};
-        std::uint64_t seq{0};
+        std::int64_t seq{0};
     };
 
     std::uint32_t max_concurrent_{3};
-    std::uint64_t next_seq_{1};
+    std::int64_t next_seq_{1};
     std::vector<Entry> entries_;
 };
 

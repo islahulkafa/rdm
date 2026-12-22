@@ -2,8 +2,12 @@
 
 #include <filesystem>
 
+#include "ui/layout/batch_form.hpp"
 #include "ui/layout/complete_summary.hpp"
 #include "ui/layout/progress_layout.hpp"
+#include "ui/layout/properties_form.hpp"
+#include "ui/layout/remove_summary.hpp"
+#include "ui/layout/scheduler_form.hpp"
 #include "ui/layout/settings_form.hpp"
 #include "ui/layout/table_model.hpp"
 #include "ui/layout/theme.hpp"
@@ -208,6 +212,165 @@ TEST(DownloadCompleteTest, ExtractsFolderAndCyclesEnabledControls) {
     // Without a valid path, file actions are skipped cleanly
     EXPECT_EQ(rdm::NextCompleteControl(UrlInput, false), Close);
     EXPECT_EQ(rdm::PrevCompleteControl(Close, false), UrlInput);
+}
+
+TEST(PropertiesFormTest, ValidatesUrlLimitsAndCompletedReadOnlyState) {
+    using enum rdm::PropField;
+    const auto settings = rdm::AppSettings::Defaults(L"C:\\Downloads");
+    rdm::DownloadRecord rec;
+    rec.id = 42;
+    rec.url = "https://example.com/file.zip";
+    rec.filename = "file.zip";
+    rec.category = "Compressed";
+    rec.state = rdm::TaskState::Paused;
+    rec.priority = rdm::DownloadPriority::Normal;
+    rec.speed_limit_bps = 524288; // 512 KiB/s
+    rec.max_connections = 8;
+
+    rdm::PropertiesForm form(rec, settings);
+    EXPECT_FALSE(form.Changed());
+    EXPECT_TRUE(form.CanResume());
+    EXPECT_FALSE(form.Completed());
+    EXPECT_EQ(form.speed.text, "512");
+    EXPECT_EQ(form.connections.text, "8");
+
+    form.url.SetText("not-a-url");
+    EXPECT_EQ(form.Invalid(), Url);
+    EXPECT_FALSE(form.BuildPatch().has_value());
+
+    form.url.SetText("https://cdn.example.com/fresh.zip");
+    form.speed.SetText("0");
+    form.connections.SetText("99");
+    EXPECT_EQ(form.Invalid(), Connections);
+    form.StepConnections(1);
+    EXPECT_EQ(form.connections.text, "32");
+    form.priority_index = 2; // High
+    EXPECT_TRUE(form.Changed());
+
+    const auto patch = form.BuildPatch();
+    ASSERT_TRUE(patch.has_value());
+    EXPECT_EQ(patch->url, "https://cdn.example.com/fresh.zip");
+    EXPECT_EQ(patch->speed_limit_bps, 0U);
+    EXPECT_EQ(patch->max_connections, 32U);
+    EXPECT_EQ(patch->priority, rdm::DownloadPriority::High);
+
+    rec.state = rdm::TaskState::Completed;
+    rdm::PropertiesForm done_form(rec, settings);
+    EXPECT_TRUE(done_form.Completed());
+    EXPECT_FALSE(done_form.CanResume());
+    EXPECT_EQ(done_form.Invalid(), None);
+}
+
+TEST(BatchFormTest, ExpandsPatternManagesSelectionAndBuildsRequests) {
+    const auto settings = rdm::AppSettings::Defaults(L"C:\\Downloads");
+    rdm::BatchForm form(settings);
+    form.pattern_input.SetText("https://example.com/archive[01-03].zip");
+    form.ExpandPattern();
+
+    ASSERT_EQ(form.items.size(), 3U);
+    EXPECT_EQ(form.items[0].display_name, "archive01.zip");
+    EXPECT_EQ(form.SelectedCount(), 3U);
+
+    form.Toggle(1);
+    EXPECT_EQ(form.SelectedCount(), 2U);
+
+    form.SelectCategory(2); // Compressed (Auto=0, General=1, Compressed=2)
+    EXPECT_EQ(form.save_dir_input.text, "C:\\Downloads\\Compressed");
+
+    const auto reqs = form.BuildRequests(false);
+    ASSERT_EQ(reqs.size(), 2U);
+    EXPECT_EQ(reqs[0].url, "https://example.com/archive01.zip");
+    EXPECT_EQ(reqs[1].url, "https://example.com/archive03.zip");
+    EXPECT_EQ(reqs[0].category, "Compressed");
+    EXPECT_FALSE(reqs[0].start_immediately);
+
+    form.ClearSelection();
+    EXPECT_EQ(form.SelectedCount(), 0U);
+    form.SelectAll();
+    EXPECT_EQ(form.SelectedCount(), 3U);
+}
+
+TEST(SchedulerFormTest, ValidatesEnabledFieldsSummarizesWindowsAndPreservesSettings) {
+    using enum rdm::SchedField;
+    auto base = rdm::AppSettings::Defaults(L"C:\\Downloads");
+    base.max_concurrent_downloads = 6;
+    base.scheduler.enabled = false;
+    base.scheduler.start_minute = 22 * 60;
+    base.scheduler.stop_minute = 6 * 60;
+    base.scheduler.days_mask = 0x7F;
+    base.scheduler.post_action = rdm::PostQueueAction::None;
+
+    rdm::SchedulerForm form(base);
+    EXPECT_FALSE(form.Changed());
+    EXPECT_EQ(form.Invalid(), None);
+    EXPECT_EQ(form.WindowSummary(), "");
+
+    // Disabled fields ignore invalid edits and allow Save
+    form.start.SetText("99:99");
+    form.days_mask = 0;
+    EXPECT_EQ(form.Invalid(), None);
+    EXPECT_FALSE(form.Changed());
+
+    // Enable schedule -> validates Start, Stop, Days, and conditional Command
+    form.enabled = true;
+    EXPECT_TRUE(form.Changed());
+    EXPECT_EQ(form.Invalid(), Start);
+
+    form.start.SetText("22:00");
+    form.stop.SetText("06:00");
+    EXPECT_EQ(form.Invalid(), Days);
+    EXPECT_EQ(form.WindowSummary(), "Overnight: 22:00 to 06:00");
+
+    form.ToggleDay(1); // Mon
+    EXPECT_EQ(form.Invalid(), None);
+
+    form.stop.SetText("22:00");
+    EXPECT_EQ(form.WindowSummary(), "All day");
+    form.stop.SetText("23:30");
+    EXPECT_EQ(form.WindowSummary(), "Daily: 22:00 to 23:30");
+
+    form.action_index = static_cast<std::size_t>(rdm::PostQueueAction::RunCommand);
+    EXPECT_EQ(form.Invalid(), Command);
+    form.command.SetText("C:\\Tools\\notify.bat");
+    EXPECT_EQ(form.Invalid(), None);
+
+    const auto built = form.Build(base);
+    ASSERT_TRUE(built.has_value());
+    EXPECT_EQ(built->max_concurrent_downloads, 6U);
+    EXPECT_TRUE(built->scheduler.enabled);
+    EXPECT_EQ(built->scheduler.start_minute, 22U * 60U);
+    EXPECT_EQ(built->scheduler.stop_minute, 23U * 60U + 30U);
+    EXPECT_EQ(built->scheduler.days_mask, 0x02U);
+    EXPECT_EQ(built->scheduler.post_action, rdm::PostQueueAction::RunCommand);
+    EXPECT_EQ(built->scheduler.post_command, "C:\\Tools\\notify.bat");
+    EXPECT_FALSE(rdm::SchedulerForm(*built).Changed());
+}
+
+TEST(RemoveSummaryTest, FormatsHeadlineDetailsAndCyclesControls) {
+    rdm::RemoveRequestInfo single;
+    single.ids = {1};
+    single.filenames = {"archive.zip"};
+    single.active_count = 0;
+    EXPECT_EQ(rdm::BuildRemoveHeadline(single), "Remove \"archive.zip\" from the list?");
+    EXPECT_EQ(rdm::BuildRemoveDetail(single), "");
+
+    rdm::RemoveRequestInfo single_active = single;
+    single_active.active_count = 1;
+    EXPECT_EQ(rdm::BuildRemoveDetail(single_active), "This active download will be stopped.");
+
+    rdm::RemoveRequestInfo multi;
+    multi.ids = {1, 2, 3, 4};
+    multi.filenames = {"a.zip", "b.iso", "c.exe", "d.pdf"};
+    multi.active_count = 2;
+    EXPECT_EQ(rdm::BuildRemoveHeadline(multi), "Remove 4 downloads from the list?");
+    EXPECT_EQ(rdm::BuildRemoveDetail(multi),
+              "2 active downloads will be stopped. Files: a.zip, b.iso, and 2 more.");
+
+    using enum rdm::RemoveControl;
+    EXPECT_EQ(rdm::NextRemoveControl(DeleteFiles), Remove);
+    EXPECT_EQ(rdm::NextRemoveControl(Remove), Cancel);
+    EXPECT_EQ(rdm::NextRemoveControl(Cancel), DeleteFiles);
+    EXPECT_EQ(rdm::PrevRemoveControl(DeleteFiles), Cancel);
 }
 
 TEST(UiThemeTest, MeetsWcagContrastForDarkAndLightPalettes) {

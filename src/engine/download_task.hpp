@@ -113,6 +113,8 @@ public:
 
     // Replaces URL (including mirrors) after link expiration (403/410) while keeping .part.
     [[nodiscard]] Result<void> RefreshUrl(std::string new_url);
+    [[nodiscard]] Result<void> UpdateTransferMetadata(std::string new_url, std::string referer,
+                                                      std::string cookies, std::string checksum);
 
     void SetSpeedLimit(std::uint64_t bytes_per_sec) noexcept;
     void SetMaxConnections(std::uint32_t max_conns) noexcept;

@@ -158,7 +158,16 @@ Result<std::uint32_t> DecodeLengthPrefixedLength(std::span<const std::uint8_t, 4
 
 std::string EncodePipeCommandJson(const PipeCommand& cmd) {
     JsonObject obj;
-    obj["cmd"] = (cmd.kind == PipeCommand::Kind::Add) ? JsonValue("add") : JsonValue("show");
+    switch (cmd.kind) {
+    case PipeCommand::Kind::Add: obj["cmd"] = JsonValue("add"); break;
+    case PipeCommand::Kind::Ping: obj["cmd"] = JsonValue("ping"); break;
+    case PipeCommand::Kind::Batch:
+        obj["cmd"] = JsonValue("batch");
+        obj["batch_text"] = JsonValue(cmd.batch_text);
+        break;
+    case PipeCommand::Kind::Show:
+    default: obj["cmd"] = JsonValue("show"); break;
+    }
     if (cmd.kind == PipeCommand::Kind::Add) {
         obj["url"] = JsonValue(cmd.url);
         if (!cmd.filename.empty()) {
@@ -197,6 +206,20 @@ Result<PipeCommand> DecodePipeCommandJson(std::string_view json) {
     PipeCommand out;
     if (kind_str == "show") {
         out.kind = PipeCommand::Kind::Show;
+        return out;
+    }
+    if (kind_str == "ping") {
+        out.kind = PipeCommand::Kind::Ping;
+        return out;
+    }
+    if (kind_str == "batch") {
+        const auto* bt = parsed->Find("batch_text");
+        if (bt == nullptr || !bt->IsString() || bt->AsString().empty()) {
+            return MakeError(ErrorCode::InvalidArgument,
+                             "Pipe batch command requires non-empty batch_text");
+        }
+        out.kind = PipeCommand::Kind::Batch;
+        out.batch_text = bt->AsString();
         return out;
     }
     if (kind_str != "add") {

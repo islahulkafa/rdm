@@ -84,6 +84,7 @@ add_library(rdm_core STATIC
     http/connection.cpp
     http/connection_pool.cpp
     http/proxy.cpp
+    engine/batch_parser.cpp
     engine/buffer_pool.cpp
     engine/disk_writer.cpp
     engine/download_task.cpp
@@ -237,9 +238,11 @@ if(WIN32 AND RDM_HAS_SKIA)
         ui/windows/about_dialog.cpp
         ui/windows/add_url_dialog.cpp
         ui/windows/app.cpp
+        ui/windows/batch_dialog.cpp
         ui/windows/download_complete_dialog.cpp
         ui/windows/main_window.cpp
         ui/windows/progress_window.cpp
+        ui/windows/properties_dialog.cpp
         ui/windows/remove_dialog.cpp
         ui/windows/scheduler_dialog.cpp
         ui/windows/settings_dialog.cpp

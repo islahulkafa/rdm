@@ -91,5 +91,39 @@ TEST(NativeMessagingTest, BridgesNativeMessageStreamToNamedPipeServer) {
     ASSERT_TRUE(parsed.has_value());
     EXPECT_TRUE(parsed->Find("ok")->AsBool(false));
 
+    // Ping with running server -> app_running = true; batch -> delivers PipeCommand::Kind::Batch
+    std::stringstream ping_req;
+    ASSERT_TRUE(rdm::WriteNativeMessage(ping_req, R"({"action":"ping"})").has_value());
+    std::stringstream ping_resp;
+    EXPECT_TRUE(rdm::ProcessNativeMessageOnce(ping_req, ping_resp, pipe_name));
+    const auto ping_reply = rdm::ReadNativeMessage(ping_resp);
+    ASSERT_TRUE(ping_reply.has_value());
+    const auto ping_json = rdm::JsonValue::Parse(*ping_reply);
+    ASSERT_TRUE(ping_json.has_value());
+    EXPECT_TRUE(ping_json->Find("ok")->AsBool(false));
+    EXPECT_TRUE(ping_json->Find("app_running")->AsBool(false));
+
+    std::stringstream batch_req;
+    ASSERT_TRUE(rdm::WriteNativeMessage(
+                    batch_req,
+                    R"({"action":"batch","batch_text":"https://example.com/a.zip\nhttps://example.com/b.zip"})")
+                    .has_value());
+    std::stringstream batch_resp;
+    EXPECT_TRUE(rdm::ProcessNativeMessageOnce(batch_req, batch_resp, pipe_name));
+    EXPECT_EQ(got.kind, rdm::PipeCommand::Kind::Batch);
+    EXPECT_EQ(got.batch_text, "https://example.com/a.zip\nhttps://example.com/b.zip");
+
     server.Stop();
+
+    // Ping when no server is listening -> app_running = false without launching rdm.exe
+    std::stringstream closed_req;
+    ASSERT_TRUE(rdm::WriteNativeMessage(closed_req, R"({"action":"ping"})").has_value());
+    std::stringstream closed_resp;
+    EXPECT_TRUE(rdm::ProcessNativeMessageOnce(closed_req, closed_resp, pipe_name));
+    const auto closed_reply = rdm::ReadNativeMessage(closed_resp);
+    ASSERT_TRUE(closed_reply.has_value());
+    const auto closed_json = rdm::JsonValue::Parse(*closed_reply);
+    ASSERT_TRUE(closed_json.has_value());
+    EXPECT_TRUE(closed_json->Find("ok")->AsBool(false));
+    EXPECT_FALSE(closed_json->Find("app_running")->AsBool(true));
 }

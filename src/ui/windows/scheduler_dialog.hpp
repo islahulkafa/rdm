@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/engine.hpp"
+#include "ui/layout/scheduler_form.hpp"
 #include "ui/layout/theme.hpp"
 #include "ui/layout/widget_state.hpp"
 #include "ui/windows/skia_window_host.hpp"
@@ -8,7 +9,6 @@
 
 #include "include/core/SkCanvas.h"
 
-#include <array>
 #include <string>
 
 namespace rdm {
@@ -27,33 +27,30 @@ public:
     void RenderOffscreen(SkCanvas* canvas, float width, float height);
 
 private:
-    void Layout(float width, float height) noexcept;
-    void Save();
+    void Save(bool close_after);
+    void Focus(SchedField field, bool select_all = false);
+    void Activate(SchedField field);
+    void MouseDown(float x, float y, bool shift);
+    void MouseUp(float x, float y);
+    void Key(std::uint32_t key, bool ctrl, bool shift);
+    void CycleFocus(bool shift);
+    void EditKey(TextInputState& input, std::uint32_t key, bool ctrl, bool shift);
+    void DrawSingleField(SkCanvas* canvas, SchedField id, SkRect rect, const char* label);
+    [[nodiscard]] bool Enabled(SchedField field) const;
+    [[nodiscard]] TextInputState* Input(SchedField field) noexcept;
+    [[nodiscard]] static SkRect FieldRect(SchedField field) noexcept;
 
     Engine& engine_;
     const UiFonts& fonts_;
     ThemePalette palette_;
     SkiaWindowHost host_;
 
-    bool enabled_{false};
-    std::uint8_t days_mask_{0x7F};
-    TextInputState start_input_{"00:00", "HH:MM"};
-    TextInputState stop_input_{"06:00", "HH:MM"};
-    TextInputState cmd_input_{"", "Optional executable or command with {file}"};
+    SchedulerForm form_{AppSettings{}};
+    SchedField focus_{SchedField::Enable};
+    SchedField pressed_{SchedField::None};
+    SchedField invalid_{SchedField::None};
     DropdownState action_dd_;
     std::string error_text_;
-
-    SkRect enabled_rect_{SkRect::MakeEmpty()};
-    SkRect start_rect_{SkRect::MakeEmpty()};
-    SkRect stop_rect_{SkRect::MakeEmpty()};
-    std::array<SkRect, 7> day_rects_{};
-    SkRect action_rect_{SkRect::MakeEmpty()};
-    SkRect cmd_rect_{SkRect::MakeEmpty()};
-    SkRect start_queue_btn_{SkRect::MakeEmpty()};
-    SkRect stop_queue_btn_{SkRect::MakeEmpty()};
-    SkRect save_btn_{SkRect::MakeEmpty()};
-    SkRect cancel_btn_{SkRect::MakeEmpty()};
-
     bool cursor_visible_{true};
     float mouse_x_{-1.0F};
     float mouse_y_{-1.0F};

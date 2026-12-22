@@ -342,6 +342,25 @@ Result<void> DownloadTask::RefreshUrl(std::string new_url) {
     return {};
 }
 
+Result<void> DownloadTask::UpdateTransferMetadata(std::string new_url, std::string referer,
+                                                  std::string cookies, std::string checksum) {
+    auto parsed = Url::Parse(new_url);
+    if (!parsed.has_value()) {
+        return std::unexpected(parsed.error());
+    }
+    std::scoped_lock lock(mutex_);
+    if (config_.url != new_url) {
+        config_.url = std::move(new_url);
+        final_url_ = config_.url;
+        current_mirror_idx_ = 0;
+        consecutive_failures_ = 0;
+    }
+    config_.referer = std::move(referer);
+    config_.cookies = std::move(cookies);
+    config_.expected_checksum = std::move(checksum);
+    return {};
+}
+
 void DownloadTask::SetSpeedLimit(std::uint64_t bytes_per_sec) noexcept {
     rate_limiter_.SetRate(bytes_per_sec);
 }

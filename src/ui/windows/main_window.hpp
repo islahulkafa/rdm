@@ -14,6 +14,7 @@
 #include "include/core/SkCanvas.h"
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -26,6 +27,11 @@ namespace rdm {
 
 struct MainWindowActions {
     std::function<void(std::string initial_url)> on_add_url;
+    std::function<void()> on_open_batch;
+    std::function<void()> on_import_urls;
+    std::function<void(std::vector<DownloadId>)> on_export_urls;
+    std::function<void(DownloadId)> on_open_properties;
+    std::function<void(std::uint64_t bps)> on_set_speed_limit;
     std::function<void()> on_open_settings;
     std::function<void()> on_open_scheduler;
     std::function<void()> on_open_about;
@@ -114,6 +120,7 @@ private:
     void UpdateToolbarEnablement();
     void DispatchToolbarAction(int id);
     void OpenMenuBarDropdown(std::size_t menu_idx);
+    void OpenSpeedLimiterMenu(float x, float y);
     void OpenContextMenuAt(float x, float y);
     void HandleContextMenuCommand(std::uint32_t cmd);
     void ApplyRowSelectionClick(std::size_t row_idx, bool ctrl, bool shift);
@@ -163,6 +170,8 @@ private:
     SkRect table_header_rect_{SkRect::MakeEmpty()};
     SkRect table_body_rect_{SkRect::MakeEmpty()};
     SkRect status_rect_{SkRect::MakeEmpty()};
+    SkRect speed_pane_rect_{SkRect::MakeEmpty()};
+    std::uint64_t last_speed_limit_bps_{1048576ULL};
 
     float sidebar_width_{196.0F};
     bool resizing_sidebar_{false};
@@ -174,7 +183,7 @@ private:
     std::optional<std::size_t> hovered_row_;
     std::optional<std::size_t> hovered_sidebar_;
     std::optional<int> hovered_toolbar_id_;
-    std::optional<int> tooltip_toolbar_id_;
+    std::chrono::steady_clock::time_point tooltip_hover_at_{};
 
     // Column resize / reorder state
     std::optional<std::size_t> resizing_col_;

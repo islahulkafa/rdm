@@ -16,6 +16,7 @@
 
 #include "base/json.hpp"
 #include "base/utf.hpp"
+#include "base/version.hpp"
 #include "os/paths.hpp"
 
 namespace rdm {
@@ -116,6 +117,33 @@ Result<PipeCommand> ParseNativeHostRequest(std::string_view json) {
     if (!parsed->IsObject()) {
         return MakeError(ErrorCode::ParseError, "Native host request must be a JSON object");
     }
+    if (const auto* act = parsed->Find("action"); act != nullptr && act->IsString()) {
+        const std::string& action = act->AsString();
+        if (action == "ping") {
+            PipeCommand cmd;
+            cmd.kind = PipeCommand::Kind::Ping;
+            return cmd;
+        }
+        if (action == "show") {
+            PipeCommand cmd;
+            cmd.kind = PipeCommand::Kind::Show;
+            return cmd;
+        }
+        if (action == "batch") {
+            const auto* bt = parsed->Find("batch_text");
+            if (bt == nullptr || !bt->IsString() || bt->AsString().empty()) {
+                return MakeError(ErrorCode::InvalidArgument,
+                                 "Batch request requires non-empty batch_text");
+            }
+            PipeCommand cmd;
+            cmd.kind = PipeCommand::Kind::Batch;
+            cmd.batch_text = bt->AsString();
+            return cmd;
+        }
+        if (action != "add") {
+            return MakeError(ErrorCode::InvalidArgument, "Unknown native host action: " + action);
+        }
+    }
     const auto* url_v = parsed->Find("url");
     if (url_v == nullptr || !url_v->IsString() || !StartsWithHttpCI(url_v->AsString())) {
         return MakeError(ErrorCode::InvalidArgument, "Request requires valid http(s) url");
@@ -160,6 +188,22 @@ bool ProcessNativeMessageOnce(std::istream& in, std::ostream& out,
         return true;
     }
 
+    if (cmd_res->kind == PipeCommand::Kind::Ping) {
+        auto ping_res = PipeClient::Send(pipe_name, *cmd_res, 200);
+        if (!ping_res) {
+            const std::wstring alt_pipe = DefaultPipeName(!IsPortableMode());
+            if (alt_pipe != pipe_name) {
+                ping_res = PipeClient::Send(alt_pipe, *cmd_res, 200);
+            }
+        }
+        JsonObject reply;
+        reply["ok"] = JsonValue(true);
+        reply["app_running"] = JsonValue(ping_res.has_value());
+        reply["version"] = JsonValue(std::string(CoreVersion()));
+        (void)WriteNativeMessage(out, JsonValue(std::move(reply)).Dump());
+        return true;
+    }
+
     auto send_res = PipeClient::Send(pipe_name, *cmd_res, 500);
     if (!send_res) {
         const std::wstring alt_pipe = DefaultPipeName(!IsPortableMode());
@@ -170,7 +214,10 @@ bool ProcessNativeMessageOnce(std::istream& in, std::ostream& out,
     if (!send_res) {
         const auto rdm_exe = CurrentExeDirectory() / L"rdm.exe";
         if (std::filesystem::exists(rdm_exe)) {
-            std::wstring cmdline = L"\"" + rdm_exe.wstring() + L"\" --minimized";
+            std::wstring cmdline = L"\"" + rdm_exe.wstring() + L"\"";
+            if (cmd_res->kind != PipeCommand::Kind::Show) {
+                cmdline += L" --minimized";
+            }
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};

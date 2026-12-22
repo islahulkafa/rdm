@@ -433,6 +433,94 @@ Result<void> Engine::RefreshUrl(DownloadId id, std::string new_url) {
     return {};
 }
 
+Result<void> Engine::UpdateDownloadProperties(DownloadId id, DownloadPropertiesPatch patch) {
+    auto parsed = Url::Parse(patch.url);
+    if (!parsed.has_value()) {
+        return std::unexpected(parsed.error());
+    }
+    const std::uint32_t clamped_conns = std::clamp(patch.max_connections, 1U, 32U);
+    std::shared_ptr<DownloadTask> task;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        auto& rec = it->second.record;
+        if (!patch.category.empty()) {
+            rec.category = patch.category;
+        }
+        if (rec.state != TaskState::Completed) {
+            rec.url = patch.url;
+            rec.referer = patch.referer;
+            rec.cookies = patch.cookies;
+            rec.checksum = patch.checksum;
+            rec.priority = patch.priority;
+            rec.speed_limit_bps = patch.speed_limit_bps;
+            rec.max_connections = clamped_conns;
+            if (rec.state == TaskState::Queued) {
+                (void)queue_.SetPriority(id, patch.priority);
+            }
+            task = it->second.task;
+        }
+        library_dirty_ = true;
+    }
+    if (task) {
+        auto res = task->UpdateTransferMetadata(std::move(patch.url), std::move(patch.referer),
+                                                std::move(patch.cookies),
+                                                std::move(patch.checksum));
+        if (!res.has_value()) {
+            return res;
+        }
+        task->SetSpeedLimit(patch.speed_limit_bps);
+        task->SetMaxConnections(clamped_conns);
+    }
+    RebuildSnapshot(true);
+    return {};
+}
+
+Result<void> Engine::SetDownloadPriority(DownloadId id, DownloadPriority priority) {
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        it->second.record.priority = priority;
+        if (it->second.record.state == TaskState::Queued) {
+            (void)queue_.SetPriority(id, priority);
+        }
+        library_dirty_ = true;
+    }
+    RebuildSnapshot(true);
+    return {};
+}
+
+Result<void> Engine::MoveQueuedToFront(DownloadId id) {
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end()) {
+            return MakeError(ErrorCode::NotFound, "Download ID not found");
+        }
+        if (it->second.record.state != TaskState::Queued) {
+            return MakeError(ErrorCode::InvalidArgument, "Download is not queued");
+        }
+        (void)queue_.MoveToFront(id);
+    }
+    RebuildSnapshot(true);
+    return {};
+}
+
+std::optional<DownloadRecord> Engine::GetDownloadRecord(DownloadId id) const {
+    std::scoped_lock lock(mutex_);
+    const auto it = items_.find(id);
+    if (it == items_.end()) {
+        return std::nullopt;
+    }
+    return it->second.record;
+}
+
 Result<void> Engine::SetDownloadSpeedLimit(DownloadId id, std::uint64_t bps) {
     std::scoped_lock lock(mutex_);
     const auto it = items_.find(id);
@@ -584,14 +672,25 @@ AppSettings Engine::Settings() const {
 }
 
 Result<void> Engine::UpdateSettings(AppSettings next) {
+    AppSettings prev;
     {
         std::scoped_lock lock(mutex_);
-        settings_ = std::move(next);
+        prev = settings_;
+        settings_ = next;
         global_limiter_.SetRate(settings_.global_speed_limit_bps);
         queue_.SetMaxConcurrent(settings_.max_concurrent_downloads);
         scheduler_.Configure(settings_.scheduler);
     }
-    return SaveSettingsAtomic(state_dir_ / L"settings.json", settings_);
+    auto res = SaveSettingsAtomic(state_dir_ / L"settings.json", next);
+    if (!res.has_value()) {
+        std::scoped_lock lock(mutex_);
+        settings_ = std::move(prev);
+        global_limiter_.SetRate(settings_.global_speed_limit_bps);
+        queue_.SetMaxConcurrent(settings_.max_concurrent_downloads);
+        scheduler_.Configure(settings_.scheduler);
+        return res;
+    }
+    return {};
 }
 
 std::shared_ptr<const EngineSnapshot> Engine::Snapshot() const {

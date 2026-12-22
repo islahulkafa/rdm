@@ -102,6 +102,9 @@ bool DownloadCompleteDialog::Open(HWND owner, bool dark_title_bar, CompletedDown
     const bool ok = host_.Create(L"Download Complete", 500, 216, std::move(cb), std::move(rcb), opts);
     if (ok) {
         host_.Window().ResetCursorTimer(530);
+        if (owner == nullptr) {
+            host_.Window().ShowAndRestore();
+        }
     }
     return ok;
 }
@@ -290,11 +293,11 @@ void DownloadCompleteDialog::RenderOffscreen(SkCanvas* canvas, float width, floa
     Layout(width, height);
 
     const FileBadgeVisual badge = ResolveFileBadge(info_.filename, info_.url, palette_);
-    DrawFileBadge(canvas, 36.0F, 16.0F, badge, fonts_.ui_bold, palette_, true);
+    DrawFileBadge(canvas, 36.0F, 16.0F, badge, fonts_.ui, palette_, true);
 
     const float text_x = 72.0F;
     const float text_w = std::max(40.0F, width - text_x - 16.0F);
-    DrawTextBox(canvas, info_.filename, fonts_.ui_bold, palette_.text_primary,
+    DrawTextBox(canvas, info_.filename, fonts_.ui, palette_.text_primary,
                 SkRect::MakeXYWH(text_x, 18.0F, text_w, 22.0F), TextAlign::Left, true);
 
     const std::string summary =

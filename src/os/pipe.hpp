@@ -15,6 +15,8 @@ struct PipeCommand {
     enum class Kind : std::uint8_t {
         Show = 0,
         Add = 1,
+        Ping = 2,
+        Batch = 3,
     };
 
     Kind kind{Kind::Show};
@@ -24,6 +26,7 @@ struct PipeCommand {
     std::string cookies;
     std::string category;
     std::string save_dir;
+    std::string batch_text;
     bool auto_start{true};
 };
 

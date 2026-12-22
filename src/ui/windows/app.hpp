@@ -7,9 +7,11 @@
 #include "ui/platform/gpu_context.hpp"
 #include "ui/windows/about_dialog.hpp"
 #include "ui/windows/add_url_dialog.hpp"
+#include "ui/windows/batch_dialog.hpp"
 #include "ui/windows/download_complete_dialog.hpp"
 #include "ui/windows/main_window.hpp"
 #include "ui/windows/progress_window.hpp"
+#include "ui/windows/properties_dialog.hpp"
 #include "ui/windows/remove_dialog.hpp"
 #include "ui/windows/scheduler_dialog.hpp"
 #include "ui/windows/settings_dialog.hpp"
@@ -58,6 +60,7 @@ private:
     void ShutdownAll() noexcept;
     void RefreshTheme();
     [[nodiscard]] bool IsDarkThemeActive() const noexcept;
+    [[nodiscard]] HWND DialogOwnerIfForeground() const noexcept;
 
     void ProcessWake();
     void OpenAddUrlDialog(AddUrlPrefill prefill);
@@ -81,6 +84,8 @@ private:
     std::unordered_map<DownloadId, std::unique_ptr<ProgressWindow>> progress_windows_;
 
     std::unique_ptr<AddUrlDialog> add_url_dlg_;
+    std::unique_ptr<BatchDialog> batch_dlg_;
+    std::unique_ptr<PropertiesDialog> properties_dlg_;
     std::unique_ptr<SettingsDialog> settings_dlg_;
     std::unique_ptr<SchedulerDialog> scheduler_dlg_;
     std::unique_ptr<RemoveDialog> remove_dlg_;

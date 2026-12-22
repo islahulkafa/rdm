@@ -425,11 +425,21 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
 
     int pos_x = CW_USEDEFAULT;
     int pos_y = CW_USEDEFAULT;
-    if (options.owner != nullptr) {
+    if (options.owner != nullptr && IsIconic(options.owner) == FALSE) {
         RECT owner_rect{};
         if (GetWindowRect(options.owner, &owner_rect)) {
             pos_x = owner_rect.left + ((owner_rect.right - owner_rect.left) - win_w) / 2;
             pos_y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - win_h) / 2;
+        }
+    } else if (!options.is_main_window) {
+        const HWND ref = GetForegroundWindow();
+        if (HMONITOR mon = MonitorFromWindow(ref, MONITOR_DEFAULTTONEAREST)) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi) != FALSE) {
+                pos_x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - win_w) / 2;
+                pos_y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - win_h) / 2;
+            }
         }
     }
 

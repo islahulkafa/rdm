@@ -9,7 +9,6 @@ namespace rdm {
 
 struct UiFonts {
     SkFont ui;
-    SkFont ui_bold;
     SkFont caption;
     SkFont title;
     SkFont mono;
@@ -27,7 +26,6 @@ struct UiFonts {
         };
 
         sk_sp<SkTypeface> regular = make_tf("Segoe UI", SkFontStyle::Normal());
-        sk_sp<SkTypeface> bold = make_tf("Segoe UI", SkFontStyle::Bold());
         sk_sp<SkTypeface> mono_tf = make_tf("Consolas", SkFontStyle::Normal());
 
         auto configure = [](SkFont& f, const sk_sp<SkTypeface>& tf, float size) {
@@ -41,9 +39,8 @@ struct UiFonts {
         };
 
         configure(ui, regular, 12.0F);
-        configure(ui_bold, bold ? bold : regular, 12.0F);
         configure(caption, regular, 11.0F);
-        configure(title, bold ? bold : regular, 15.0F);
+        configure(title, regular, 15.0F);
         configure(mono, mono_tf ? mono_tf : regular, 12.0F);
     }
 };

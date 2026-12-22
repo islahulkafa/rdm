@@ -2,6 +2,7 @@
 
 #include "base/log.hpp"
 #include "base/utf.hpp"
+#include "engine/batch_parser.hpp"
 #include "host/native_messaging.hpp"
 #include "http/url.hpp"
 #include "os/paths.hpp"
@@ -57,6 +58,20 @@ bool App::IsDarkThemeActive() const noexcept {
     }
 }
 
+HWND App::DialogOwnerIfForeground() const noexcept {
+    if (!main_window_ || !main_window_->Window().IsVisible() ||
+        main_window_->Window().IsMinimized()) {
+        return nullptr;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (fg == nullptr) {
+        return nullptr;
+    }
+    DWORD fg_pid = 0;
+    (void)GetWindowThreadProcessId(fg, &fg_pid);
+    return (fg_pid == GetCurrentProcessId()) ? main_window_->Hwnd() : nullptr;
+}
+
 void App::RefreshTheme() {
     const bool dark = IsDarkThemeActive();
     palette_ = dark ? ThemePalette::Dark() : ThemePalette::Light();
@@ -85,6 +100,12 @@ void App::RefreshTheme() {
     }
     if (complete_dlg_) {
         complete_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (properties_dlg_) {
+        properties_dlg_->UpdatePalette(palette_, dark);
+    }
+    if (batch_dlg_) {
+        batch_dlg_->UpdatePalette(palette_, dark);
     }
 }
 
@@ -120,6 +141,8 @@ bool App::InitEngineAndState(const AppStartupOptions& opts, bool load_state) {
     palette_ = IsDarkThemeActive() ? ThemePalette::Dark() : ThemePalette::Light();
 
     add_url_dlg_ = std::make_unique<AddUrlDialog>(gpu_, *engine_, fonts_, palette_);
+    batch_dlg_ = std::make_unique<BatchDialog>(gpu_, *engine_, fonts_, palette_);
+    properties_dlg_ = std::make_unique<PropertiesDialog>(gpu_, *engine_, fonts_, palette_);
     settings_dlg_ = std::make_unique<SettingsDialog>(gpu_, *engine_, fonts_, palette_);
     scheduler_dlg_ = std::make_unique<SchedulerDialog>(gpu_, *engine_, fonts_, palette_);
     remove_dlg_ = std::make_unique<RemoveDialog>(gpu_, fonts_, palette_);
@@ -133,6 +156,8 @@ void App::ShutdownAll() noexcept {
     pipe_server_.Stop();
     progress_windows_.clear();
     add_url_dlg_.reset();
+    batch_dlg_.reset();
+    properties_dlg_.reset();
     settings_dlg_.reset();
     scheduler_dlg_.reset();
     remove_dlg_.reset();
@@ -181,6 +206,54 @@ int App::Run(const AppStartupOptions& opts) {
     actions.on_add_url = [this](std::string initial) {
         OpenAddUrlDialog(AddUrlPrefill{std::move(initial), {}, {}, {}, {}, {}});
     };
+    actions.on_open_batch = [this]() {
+        batch_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
+    };
+    actions.on_import_urls = [this]() {
+        if (const auto path = Win32Window::BrowseFileDialog(
+                main_window_->Hwnd(), L"Import URL List", L"URL Lists (*.txt;*.ef2)",
+                L"*.txt;*.ef2")) {
+            batch_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
+            (void)batch_dlg_->LoadFromFile(*path);
+        }
+    };
+    actions.on_export_urls = [this](std::vector<DownloadId> ids) {
+        std::vector<DownloadRecord> records;
+        if (!ids.empty()) {
+            for (DownloadId did : ids) {
+                if (auto rec = engine_->GetDownloadRecord(did)) {
+                    records.push_back(std::move(*rec));
+                }
+            }
+        } else if (const auto snap = engine_->Snapshot()) {
+            for (const auto& item : snap->items) {
+                if (auto rec = engine_->GetDownloadRecord(item.id)) {
+                    records.push_back(std::move(*rec));
+                }
+            }
+        }
+        if (records.empty()) {
+            return;
+        }
+        if (const auto out_path = Win32Window::SaveFileDialog(
+                main_window_->Hwnd(), L"Export URLs",
+                L"IDM Export (*.ef2)\0*.ef2\0Text List (*.txt)\0*.txt\0", L"*.ef2;*.txt", L"ef2",
+                L"downloads.ef2")) {
+            const auto ext = out_path->extension();
+            const std::string data =
+                (ext == L".txt" || ext == L".TXT") ? ExportUrlsTxt(records) : ExportUrlsEf2(records);
+            std::ofstream out(*out_path, std::ios::binary | std::ios::trunc);
+            out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        }
+    };
+    actions.on_open_properties = [this](DownloadId id) {
+        properties_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), id);
+    };
+    actions.on_set_speed_limit = [this](std::uint64_t bps) {
+        auto next = engine_->Settings();
+        next.global_speed_limit_bps = bps;
+        (void)engine_->UpdateSettings(std::move(next));
+    };
     actions.on_open_settings = [this]() {
         settings_dlg_->Open(
             main_window_->Hwnd(), IsDarkThemeActive(), portable_,
@@ -203,14 +276,29 @@ int App::Run(const AppStartupOptions& opts) {
         scheduler_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
     };
     actions.on_open_about = [this]() {
-        about_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
+        about_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(),
+                         AboutDialogInfo{.portable = portable_, .state_dir = state_dir_});
     };
     actions.on_open_progress = [this](DownloadId id) { OpenProgressWindow(id); };
     actions.on_request_remove = [this](std::vector<DownloadId> ids) {
-        const std::string msg = ids.size() == 1U
-                                    ? "1 download will be removed."
-                                    : (std::to_string(ids.size()) + " downloads will be removed.");
-        remove_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), std::move(ids), msg,
+        RemoveRequestInfo req;
+        req.ids = std::move(ids);
+        if (const auto snap = engine_->Snapshot()) {
+            for (DownloadId did : req.ids) {
+                const auto it = std::find_if(snap->items.begin(), snap->items.end(),
+                                             [did](const DownloadItemSnapshot& s) {
+                                                 return s.id == did;
+                                             });
+                if (it != snap->items.end()) {
+                    req.filenames.push_back(it->filename.empty() ? it->url : it->filename);
+                    if (it->state == TaskState::Downloading || it->state == TaskState::Starting ||
+                        it->state == TaskState::Verifying) {
+                        ++req.active_count;
+                    }
+                }
+            }
+        }
+        remove_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), std::move(req),
                           [this](std::vector<DownloadId> confirmed, bool del_files) {
                               for (DownloadId did : confirmed) {
                                   progress_windows_.erase(did);
@@ -353,6 +441,9 @@ void App::ProcessWake() {
     for (auto& cmd : pipe_cmds) {
         if (cmd.kind == PipeCommand::Kind::Show) {
             main_window_->Window().ShowAndRestore();
+        } else if (cmd.kind == PipeCommand::Kind::Batch && !cmd.batch_text.empty() && batch_dlg_) {
+            batch_dlg_->Open(DialogOwnerIfForeground(), IsDarkThemeActive(),
+                             std::move(cmd.batch_text));
         } else if (cmd.kind == PipeCommand::Kind::Add && LooksLikeHttpUrl(cmd.url)) {
             AddUrlPrefill prefill;
             prefill.url = std::move(cmd.url);
@@ -391,7 +482,8 @@ void App::ProcessWake() {
                     info.total_size = item_it->total_size.value_or(item_it->downloaded_bytes);
                     info.added_at_epoch_sec = item_it->added_at_epoch_sec;
                     info.completed_at_epoch_sec = item_it->completed_at_epoch_sec;
-                    complete_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), std::move(info));
+                    complete_dlg_->Open(DialogOwnerIfForeground(), IsDarkThemeActive(),
+                                        std::move(info));
                 } else {
                     main_window_->Window().ShowTrayBalloon(
                         L"Download Complete", Utf8ToWide(item_it->filename).value_or(L"File saved"));
@@ -409,8 +501,7 @@ void App::OpenAddUrlDialog(AddUrlPrefill prefill) {
     if (!main_window_ || !add_url_dlg_) {
         return;
     }
-    HWND owner = main_window_->Window().IsVisible() ? main_window_->Hwnd() : nullptr;
-    add_url_dlg_->Open(owner, IsDarkThemeActive(), std::move(prefill),
+    add_url_dlg_->Open(DialogOwnerIfForeground(), IsDarkThemeActive(), std::move(prefill),
                        [this](AddDownloadRequest req) {
                            const bool start_now = req.start_immediately;
                            const auto added = engine_->AddDownload(std::move(req));
@@ -440,7 +531,7 @@ void App::OpenProgressWindow(DownloadId id) {
         return;
     }
     auto pw = std::make_unique<ProgressWindow>(gpu_, *engine_, id, fonts_, palette_);
-    if (pw->Open(main_window_->Hwnd(), IsDarkThemeActive(), *item_it, [](DownloadId) {})) {
+    if (pw->Open(DialogOwnerIfForeground(), IsDarkThemeActive(), *item_it, [](DownloadId) {})) {
         progress_windows_.emplace(id, std::move(pw));
     }
 }
@@ -557,13 +648,15 @@ int App::RunSelfTest() {
 
     bool ok = true;
     ok &= render_check(1160, 680, [&](SkCanvas* c, float w, float h) { mw.RenderOffscreen(c, w, h); });
-    ok &= render_check(540, 360, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
-    ok &= render_check(620, 390, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
-    ok &= render_check(560, 410, [&](SkCanvas* c, float w, float h) { settings_dlg_->RenderOffscreen(c, w, h); });
-    ok &= render_check(480, 340, [&](SkCanvas* c, float w, float h) { scheduler_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(520, 232, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
+    ok &= render_check(560, 216, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(540, 416, [&](SkCanvas* c, float w, float h) { properties_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(580, 440, [&](SkCanvas* c, float w, float h) { batch_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(580, 372, [&](SkCanvas* c, float w, float h) { settings_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(500, 360, [&](SkCanvas* c, float w, float h) { scheduler_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(500, 216, [&](SkCanvas* c, float w, float h) { complete_dlg_->RenderOffscreen(c, w, h); });
-    ok &= render_check(420, 190, [&](SkCanvas* c, float w, float h) { remove_dlg_->RenderOffscreen(c, w, h); });
-    ok &= render_check(460, 340, [&](SkCanvas* c, float w, float h) { about_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(440, 208, [&](SkCanvas* c, float w, float h) { remove_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(480, 364, [&](SkCanvas* c, float w, float h) { about_dlg_->RenderOffscreen(c, w, h); });
 
     const std::string long_probe = "2.45 GiB | Resumable (Range)";
     const float full_probe_w =

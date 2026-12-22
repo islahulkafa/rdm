@@ -1,22 +1,35 @@
 #include "ui/windows/about_dialog.hpp"
 
+#include "base/utf.hpp"
 #include "base/version.hpp"
 #include "ui/layout/widget_state.hpp"
+#include "ui/platform/windows_integration.hpp"
 #include "ui/widgets/widgets.hpp"
 
-#include <array>
-#include <string>
 #include <windows.h>
+
+#include <array>
+#include <format>
+#include <string>
 
 namespace rdm {
 
-bool AboutDialog::Open(HWND owner, bool dark_title_bar) {
+bool AboutDialog::Open(HWND owner, bool dark_title_bar, AboutDialogInfo info) {
+    info_ = std::move(info);
+    copied_ = false;
+    focus_ = Control::Close;
+    pressed_.reset();
+    Layout(480.0F, 364.0F);
+
     if (IsOpen()) {
+        host_.SetClearColor(palette_.bg_surface);
+        host_.Window().SetDarkTitleBar(dark_title_bar);
         host_.Window().ShowAndRestore();
+        host_.RequestRedraw();
         return true;
     }
-    host_.SetClearColor(palette_.bg_surface);
 
+    host_.SetClearColor(palette_.bg_surface);
     Win32Callbacks cb;
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
@@ -24,13 +37,22 @@ bool AboutDialog::Open(HWND owner, bool dark_title_bar) {
         host_.RequestRedraw();
     };
     cb.on_mouse_button = [this](MouseButton btn, bool down, float x, float y, bool, bool) {
-        if (btn == MouseButton::Left && !down && close_btn_.contains(x, y)) {
-            Close();
+        if (btn != MouseButton::Left) {
+            return;
         }
+        mouse_x_ = x;
+        mouse_y_ = y;
+        if (down) {
+            MouseDown(x, y);
+        } else {
+            MouseUp(x, y);
+        }
+        host_.RequestRedraw();
     };
-    cb.on_key = [this](std::uint32_t vk, bool down, bool, bool, bool) {
-        if (down && (vk == VK_ESCAPE || vk == VK_RETURN)) {
-            Close();
+    cb.on_key = [this](std::uint32_t vk, bool down, bool, bool shift, bool) {
+        if (down) {
+            Key(vk, shift);
+            host_.RequestRedraw();
         }
     };
 
@@ -45,7 +67,7 @@ bool AboutDialog::Open(HWND owner, bool dark_title_bar) {
     opts.dark_title_bar = dark_title_bar;
     opts.owner = owner;
 
-    return host_.Create(L"About Rapid Download Manager", 460, 340, std::move(cb), std::move(rcb),
+    return host_.Create(L"About Rapid Download Manager", 480, 364, std::move(cb), std::move(rcb),
                         opts);
 }
 
@@ -59,9 +81,97 @@ void AboutDialog::UpdatePalette(const ThemePalette& palette, bool dark_title_bar
 }
 
 void AboutDialog::Layout(float width, float height) noexcept {
-    const auto [primary, cancel] = ComputeDialogFooterButtons(width, height, 92.0F, 92.0F);
-    (void)cancel;
-    close_btn_ = ToSkRect(primary);
+    const float btn_y = (height - DialogMetrics::kFooterH) +
+                        ((DialogMetrics::kFooterH - DialogMetrics::kButtonH) * 0.5F);
+    folder_btn_ = SkRect::MakeXYWH(16.0F, btn_y, 120.0F, DialogMetrics::kButtonH);
+    copy_btn_ = SkRect::MakeXYWH(144.0F, btn_y, 118.0F, DialogMetrics::kButtonH);
+    close_btn_ =
+        SkRect::MakeXYWH(width - 16.0F - 76.0F, btn_y, 76.0F, DialogMetrics::kButtonH);
+}
+
+SkRect AboutDialog::ControlRect(Control control) const noexcept {
+    switch (control) {
+    case Control::OpenFolder: return !info_.state_dir.empty() ? folder_btn_ : SkRect::MakeEmpty();
+    case Control::CopyInfo: return copy_btn_;
+    case Control::Close: return close_btn_;
+    }
+    return SkRect::MakeEmpty();
+}
+
+std::optional<AboutDialog::Control> AboutDialog::HitTest(float x, float y) const noexcept {
+    for (const auto c : {Control::OpenFolder, Control::CopyInfo, Control::Close}) {
+        if (ControlRect(c).contains(x, y)) {
+            return c;
+        }
+    }
+    return std::nullopt;
+}
+
+void AboutDialog::Activate(Control control) {
+    switch (control) {
+    case Control::OpenFolder:
+        if (!info_.state_dir.empty()) {
+            (void)ShellOpenFile(info_.state_dir);
+        }
+        break;
+    case Control::CopyInfo: {
+        const std::string dir_utf8 = WideToUtf8(info_.state_dir.wstring()).value_or("");
+        const std::string sys = std::format(
+            "Rapid Download Manager {}\r\nMode: {}\r\nData: {}\r\n", CoreVersion(),
+            info_.portable ? "Portable" : "Installed", dir_utf8);
+        Win32Window::SetClipboardText(host_.Window().Hwnd(), sys);
+        copied_ = true;
+        break;
+    }
+    case Control::Close: Close(); break;
+    }
+}
+
+void AboutDialog::MouseDown(float x, float y) {
+    pressed_.reset();
+    if (const auto hit = HitTest(x, y)) {
+        focus_ = *hit;
+        pressed_ = *hit;
+    }
+}
+
+void AboutDialog::MouseUp(float x, float y) {
+    const auto released = pressed_;
+    pressed_.reset();
+    if (released.has_value() && ControlRect(*released).contains(x, y)) {
+        Activate(*released);
+    }
+}
+
+void AboutDialog::Key(std::uint32_t key, bool shift) {
+    if (key == VK_ESCAPE) {
+        Close();
+        return;
+    }
+    if (key == VK_TAB || key == VK_LEFT || key == VK_RIGHT) {
+        const bool back = shift || (key == VK_LEFT);
+        constexpr std::array<Control, 3> kOrder{Control::OpenFolder, Control::CopyInfo,
+                                                Control::Close,};
+        std::size_t idx = 0;
+        for (std::size_t i = 0; i < kOrder.size(); ++i) {
+            if (kOrder.at(i) == focus_) {
+                idx = i;
+                break;
+            }
+        }
+        for (std::size_t step = 0; step < kOrder.size(); ++step) {
+            idx = back ? ((idx + kOrder.size() - 1U) % kOrder.size())
+                       : ((idx + 1U) % kOrder.size());
+            if (!ControlRect(kOrder.at(idx)).isEmpty()) {
+                focus_ = kOrder.at(idx);
+                return;
+            }
+        }
+        return;
+    }
+    if (key == VK_SPACE || key == VK_RETURN) {
+        Activate(focus_);
+    }
 }
 
 void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
@@ -70,46 +180,71 @@ void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
     }
     Layout(width, height);
 
-    DrawRdmLogo(canvas, SkRect::MakeXYWH(20.0F, 18.0F, 48.0F, 48.0F), palette_);
+    DrawRdmLogo(canvas, SkRect::MakeXYWH(16.0F, 16.0F, 36.0F, 36.0F), palette_);
     DrawTextBox(canvas, "Rapid Download Manager", fonts_.title, palette_.text_primary,
-                SkRect::MakeXYWH(80.0F, 20.0F, width - 96.0F, 24.0F), TextAlign::Left, true);
-    const std::string ver = std::string("Version ") + std::string(CoreVersion());
+                SkRect::MakeXYWH(64.0F, 14.0F, width - 80.0F, 22.0F), TextAlign::Left, true);
+    const std::string ver = std::format("Version {}, {} mode", CoreVersion(),
+                                        info_.portable ? "Portable" : "Installed");
     DrawTextBox(canvas, ver, fonts_.ui, palette_.text_secondary,
-                SkRect::MakeXYWH(80.0F, 46.0F, width - 96.0F, 18.0F), TextAlign::Left, true);
+                SkRect::MakeXYWH(64.0F, 38.0F, width - 80.0F, 18.0F), TextAlign::Left, true);
 
     DrawTextBox(canvas,
-                "High-performance Windows HTTP/HTTPS segmented download manager built with C++23, "
-                "IOCP, Schannel TLS, and Skia D3D12.",
+                "Windows HTTP/HTTPS segmented download manager built with C++23, IOCP, "
+                "Schannel TLS, and Skia D3D12.",
                 fonts_.caption, palette_.text_muted,
-                SkRect::MakeXYWH(20.0F, 80.0F, width - 40.0F, 34.0F), TextAlign::Left, true);
+                SkRect::MakeXYWH(16.0F, 68.0F, width - 32.0F, 32.0F), TextAlign::Left, true);
 
-    const SkRect kb_box = SkRect::MakeXYWH(20.0F, 122.0F, width - 40.0F, 152.0F);
-    DrawGroupBox(canvas, kb_box, "Keyboard Shortcuts", fonts_.ui_bold, palette_);
+    SkPaint sep;
+    sep.setColor(ToSkColor(palette_.border_subtle));
+    sep.setStrokeWidth(1.0F);
+    canvas->drawLine(16.0F, 108.5F, width - 16.0F, 108.5F, sep);
+
+    DrawTextBox(canvas, "Keyboard shortcuts", fonts_.ui, palette_.text_primary,
+                SkRect::MakeXYWH(16.0F, 120.0F, width - 32.0F, 20.0F), TextAlign::Left, true);
 
     struct Shortcut {
         const char* key;
         const char* desc;
     };
-    static constexpr std::array<Shortcut, 4> kShortcuts{{
-        {"Ctrl+N", "Add new URL download"},
-        {"Ctrl+F", "Focus search filter"},
-        {"Space", "Pause or resume selected download"},
-        {"Delete", "Remove selected download(s)"},
-    }};
+    static constexpr std::array<Shortcut, 6> kShortcuts{{
+        {.key = "Ctrl+N", .desc = "Add new URL"},
+        {.key = "Alt+Enter", .desc = "Download properties"},
+        {.key = "Ctrl+B", .desc = "Batch download"},
+        {.key = "Space", .desc = "Pause or resume"},
+        {.key = "Ctrl+F", .desc = "Find / filter"},
+        {.key = "Del", .desc = "Remove selected"},
+    },};
 
-    float y = kb_box.top() + 24.0F;
-    for (const auto& s : kShortcuts) {
-        const float kw = DrawKeycap(canvas, kb_box.left() + 14.0F, y, s.key, fonts_.mono, palette_);
+    for (std::size_t i = 0; i < kShortcuts.size(); ++i) {
+        const float col_x = (i % 2U == 0U) ? 16.0F : 252.0F;
+        const std::size_t row = i / 2U;
+        const float row_y = 148.0F + (static_cast<float>(row) * 32.0F);
+        const auto& s = kShortcuts.at(i);
+        (void)DrawKeycap(canvas, col_x, row_y, s.key, fonts_.mono, palette_);
         DrawTextBox(canvas, s.desc, fonts_.ui, palette_.text_secondary,
-                    SkRect::MakeLTRB(kb_box.left() + 24.0F + kw, y, kb_box.right() - 12.0F,
-                                     y + 20.0F),
-                    TextAlign::Left, true);
-        y += 28.0F;
+                    SkRect::MakeXYWH(col_x + 84.0F, row_y, 136.0F, 22.0F), TextAlign::Left, true);
     }
 
+    canvas->drawLine(16.0F, 256.5F, width - 16.0F, 256.5F, sep);
+    DrawTextBox(canvas, "Data folder", fonts_.ui, palette_.text_secondary,
+                SkRect::MakeXYWH(16.0F, 268.0F, 76.0F, 20.0F), TextAlign::Left, false);
+    const std::string dir_utf8 = info_.state_dir.empty()
+                                     ? "(Default)"
+                                     : WideToUtf8(info_.state_dir.wstring()).value_or("");
+    DrawTextBox(canvas, dir_utf8, fonts_.mono, palette_.text_muted,
+                SkRect::MakeXYWH(96.0F, 268.0F, width - 112.0F, 20.0F), TextAlign::Left, true);
+
     DrawClassicDialogFooter(canvas, width, height, palette_, "", nullptr);
-    DrawToolbarButton(canvas, close_btn_, "Close", fonts_.ui, palette_,
-                      close_btn_.contains(mouse_x_, mouse_y_), false, true, true);
+    const auto draw_btn = [&](Control id, SkRect rect, std::string_view label, bool enabled,
+                              bool primary) {
+        const bool hover = enabled && rect.contains(mouse_x_, mouse_y_);
+        const bool down = pressed_.has_value() && *pressed_ == id && hover;
+        DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !down, down, enabled,
+                          primary);
+    };
+    draw_btn(Control::OpenFolder, folder_btn_, "Open Data Folder", !info_.state_dir.empty(), false);
+    draw_btn(Control::CopyInfo, copy_btn_, copied_ ? "Copied" : "Copy System Info", true, false);
+    draw_btn(Control::Close, close_btn_, "Close", true, true);
 }
 
 } // namespace rdm

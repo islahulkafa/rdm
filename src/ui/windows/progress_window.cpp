@@ -136,8 +136,13 @@ bool ProgressWindow::Open(HWND owner, bool dark_title_bar, const DownloadItemSna
     for (const auto speed : kSpeedPresets) {
         limits_.options.emplace_back(speed == 0 ? "Unlimited" : FormatSpeed(speed));
     }
-    return host_.Create(Utf8ToWide(ProgressTitle(item_)).value_or(L"Download Progress"),
-                        ProgressLayout::kWidth, layout_.Height(), std::move(cb), std::move(rcb), opts);
+    const bool created = host_.Create(
+        Utf8ToWide(ProgressTitle(item_)).value_or(L"Download Progress"),
+        ProgressLayout::kWidth, layout_.Height(), std::move(cb), std::move(rcb), opts);
+    if (created && owner == nullptr) {
+        host_.Window().ShowAndRestore();
+    }
+    return created;
 }
 
 void ProgressWindow::Close() noexcept {

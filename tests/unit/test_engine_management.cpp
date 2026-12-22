@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "engine/batch_parser.hpp"
 #include "engine/engine.hpp"
 #include "engine/library_store.hpp"
 #include "engine/queue.hpp"
@@ -97,4 +98,137 @@ TEST(QueueAndSchedulerTest, RespectsConcurrencyPriorityAndFakeClockWindows) {
     clock.SetWall(base + std::chrono::hours(10) + std::chrono::minutes(5));
     auto d2 = sched.Evaluate(/*active=*/1, /*queued=*/0);
     EXPECT_TRUE(d2.stop_queue);
+}
+
+TEST(QueuePriorityTest, SetsPriorityAndMovesQueuedItemToFront) {
+    rdm::DownloadQueue q(1);
+    q.Enqueue(1, rdm::DownloadPriority::Normal);
+    q.Enqueue(2, rdm::DownloadPriority::Normal);
+    q.Enqueue(3, rdm::DownloadPriority::Low);
+
+    EXPECT_TRUE(q.SetPriority(3, rdm::DownloadPriority::High));
+    EXPECT_TRUE(q.MoveToFront(2));
+    auto first = q.SelectToStart(0);
+    ASSERT_EQ(first.size(), 1U);
+    EXPECT_EQ(first[0], 3U);
+
+    auto second = q.SelectToStart(0);
+    ASSERT_EQ(second.size(), 1U);
+    EXPECT_EQ(second[0], 2U);
+
+    auto third = q.SelectToStart(0);
+    ASSERT_EQ(third.size(), 1U);
+    EXPECT_EQ(third[0], 1U);
+    EXPECT_FALSE(q.SetPriority(999, rdm::DownloadPriority::High));
+    EXPECT_FALSE(q.MoveToFront(999));
+}
+
+TEST(BatchParserTest, ExpandsWildcardsParsesEf2AndExportsRoundTrip) {
+    const auto padded = rdm::ExpandWildcardUrl("https://example.com/part[01-03].bin");
+    ASSERT_EQ(padded.size(), 3U);
+    EXPECT_EQ(padded[0], "https://example.com/part01.bin");
+    EXPECT_EQ(padded[2], "https://example.com/part03.bin");
+
+    const auto alpha = rdm::ExpandWildcardUrl("https://example.com/vol-[a-c]/[1-2].zip");
+    ASSERT_EQ(alpha.size(), 6U);
+    EXPECT_EQ(alpha[0], "https://example.com/vol-a/1.zip");
+    EXPECT_EQ(alpha[5], "https://example.com/vol-c/2.zip");
+
+    const auto capped = rdm::ExpandWildcardUrl("https://example.com/f[0001-1500].bin", 10);
+    EXPECT_EQ(capped.size(), 10U);
+
+    const std::string ef2 =
+        "<\n"
+        "https://example.com/a.zip\n"
+        "referer: https://example.com/page\n"
+        "cookie: sid=abc\n"
+        "filename: custom.zip\n"
+        ">\n"
+        "# comment line\n"
+        "https://example.com/b[1-2].iso\n"
+        "not-a-url\n";
+    const auto parsed = rdm::ParseBatchText(ef2);
+    ASSERT_EQ(parsed.entries.size(), 3U);
+    EXPECT_EQ(parsed.invalid_lines, 1U);
+    EXPECT_EQ(parsed.entries[0].url, "https://example.com/a.zip");
+    EXPECT_EQ(parsed.entries[0].referer, "https://example.com/page");
+    EXPECT_EQ(parsed.entries[0].cookies, "sid=abc");
+    EXPECT_EQ(parsed.entries[0].filename, "custom.zip");
+    EXPECT_EQ(parsed.entries[1].url, "https://example.com/b1.iso");
+    EXPECT_EQ(parsed.entries[2].url, "https://example.com/b2.iso");
+
+    std::vector<rdm::DownloadRecord> recs(2);
+    recs[0].url = "https://example.com/a.zip";
+    recs[0].referer = "https://example.com/page";
+    recs[0].cookies = "sid=abc";
+    recs[0].filename = "custom.zip";
+    recs[1].url = "https://example.com/b.iso";
+
+    const auto txt_out = rdm::ExportUrlsTxt(recs);
+    EXPECT_EQ(txt_out, "https://example.com/a.zip\r\nhttps://example.com/b.iso\r\n");
+
+    const auto ef2_out = rdm::ExportUrlsEf2(recs);
+    const auto reparsed = rdm::ParseBatchText(ef2_out);
+    ASSERT_EQ(reparsed.entries.size(), 2U);
+    EXPECT_EQ(reparsed.entries[0].referer, "https://example.com/page");
+    EXPECT_EQ(reparsed.entries[0].cookies, "sid=abc");
+    EXPECT_EQ(reparsed.entries[0].filename, "custom.zip");
+}
+
+TEST(EngineManagementTest, UpdatesPropertiesPriorityAndRollsBackFailedSettingsSave) {
+    const auto dir = std::filesystem::temp_directory_path() / "rdm_test_engine_props";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    rdm::EngineOptions opts;
+    opts.load_persisted_state = false;
+    opts.default_download_dir = dir / "dl";
+    auto eng_res = rdm::Engine::Create(dir, std::move(opts));
+    ASSERT_TRUE(eng_res.has_value()) << eng_res.error().ToString();
+    auto& engine = **eng_res;
+
+    rdm::AddDownloadRequest req;
+    req.url = "https://example.com/expired.zip";
+    req.filename = "expired.zip";
+    req.start_immediately = false;
+    const auto id_res = engine.AddDownload(std::move(req));
+    ASSERT_TRUE(id_res.has_value());
+    const rdm::DownloadId id = *id_res;
+
+    rdm::DownloadPropertiesPatch patch;
+    patch.url = "https://example.com/fresh.zip";
+    patch.referer = "https://example.com/ref";
+    patch.cookies = "k=v";
+    patch.checksum = "sha256:0000";
+    patch.category = "Compressed";
+    patch.priority = rdm::DownloadPriority::High;
+    patch.speed_limit_bps = 131072;
+    patch.max_connections = 12;
+    ASSERT_TRUE(engine.UpdateDownloadProperties(id, patch).has_value());
+
+    const auto rec = engine.GetDownloadRecord(id);
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_EQ(rec->url, "https://example.com/fresh.zip");
+    EXPECT_EQ(rec->referer, "https://example.com/ref");
+    EXPECT_EQ(rec->cookies, "k=v");
+    EXPECT_EQ(rec->checksum, "sha256:0000");
+    EXPECT_EQ(rec->category, "Compressed");
+    EXPECT_EQ(rec->priority, rdm::DownloadPriority::High);
+    EXPECT_EQ(rec->speed_limit_bps, 131072U);
+    EXPECT_EQ(rec->max_connections, 12U);
+
+    EXPECT_TRUE(engine.SetDownloadPriority(id, rdm::DownloadPriority::Low).has_value());
+    EXPECT_TRUE(engine.MoveQueuedToFront(id).has_value());
+    EXPECT_EQ(engine.GetDownloadRecord(id)->priority, rdm::DownloadPriority::Low);
+
+    const auto orig_limit = engine.Settings().global_speed_limit_bps;
+    std::filesystem::remove(dir / "settings.json");
+    std::filesystem::create_directory(dir / "settings.json");
+    auto bad_settings = engine.Settings();
+    bad_settings.global_speed_limit_bps = 999999;
+    EXPECT_FALSE(engine.UpdateSettings(std::move(bad_settings)).has_value());
+    EXPECT_EQ(engine.Settings().global_speed_limit_bps, orig_limit);
+
+    engine.Stop();
+    std::filesystem::remove_all(dir);
 }

@@ -55,6 +55,17 @@ struct AddDownloadRequest {
     bool null_sink{false};
 };
 
+struct DownloadPropertiesPatch {
+    std::string url;
+    std::string referer;
+    std::string cookies;
+    std::string checksum;
+    std::string category;
+    DownloadPriority priority{DownloadPriority::Normal};
+    std::uint64_t speed_limit_bps{0};
+    std::uint32_t max_connections{8};
+};
+
 class Engine {
 public:
     using WakeCallback = std::function<void()>;
@@ -79,8 +90,13 @@ public:
     [[nodiscard]] Result<void> Cancel(DownloadId id, bool delete_files = false);
     [[nodiscard]] Result<void> Remove(DownloadId id, bool delete_files = false);
     [[nodiscard]] Result<void> RefreshUrl(DownloadId id, std::string new_url);
+    [[nodiscard]] Result<void> UpdateDownloadProperties(DownloadId id,
+                                                        DownloadPropertiesPatch patch);
+    [[nodiscard]] Result<void> SetDownloadPriority(DownloadId id, DownloadPriority priority);
+    [[nodiscard]] Result<void> MoveQueuedToFront(DownloadId id);
     [[nodiscard]] Result<void> SetDownloadSpeedLimit(DownloadId id, std::uint64_t bps);
     [[nodiscard]] Result<void> SetDownloadMaxConnections(DownloadId id, std::uint32_t conns);
+    [[nodiscard]] std::optional<DownloadRecord> GetDownloadRecord(DownloadId id) const;
 
     void PauseAll();
     void StartQueue();

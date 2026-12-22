@@ -1,92 +1,104 @@
 #include "ui/windows/scheduler_dialog.hpp"
 
+#include "base/utf.hpp"
 #include "ui/widgets/widgets.hpp"
 
-#include <charconv>
-#include <format>
 #include <windows.h>
+
+#include <array>
+#include <string_view>
 
 namespace rdm {
 namespace {
 
-constexpr std::array<const char*, 7> kDayLabels{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 constexpr std::array<const char*, 5> kActionLabels{"None", "Sleep", "Hibernate", "Shutdown",
-                                                   "Run Command"};
+                                                   "Run Command",};
 
-[[nodiscard]] std::string FormatMinute(std::uint16_t m) {
-    const std::uint16_t clamped = static_cast<std::uint16_t>(m % 1440U);
-    return std::format("{:02}:{:02}", clamped / 60U, clamped % 60U);
+struct SchedDef {
+    SchedField id;
+    SkRect rect;
+    const char* label;
+    constexpr SchedDef(SchedField f, SkRect r, const char* l) noexcept
+        : id(f), rect(r), label(l) {}
+};
+
+constexpr std::array<SchedDef, 18> kSchedDefs{{
+    {SchedField::Enable, SkRect::MakeXYWH(16, 16, 260, 24), "Enable scheduled queue window"},
+    {SchedField::Start, SkRect::MakeXYWH(84, 52, 76, 26), "Start"},
+    {SchedField::Stop, SkRect::MakeXYWH(212, 52, 76, 26), "Stop"},
+    {SchedField::Sun, SkRect::MakeXYWH(84, 92, 52, 24), "Sun"},
+    {SchedField::Mon, SkRect::MakeXYWH(142, 92, 52, 24), "Mon"},
+    {SchedField::Tue, SkRect::MakeXYWH(200, 92, 52, 24), "Tue"},
+    {SchedField::Wed, SkRect::MakeXYWH(258, 92, 52, 24), "Wed"},
+    {SchedField::Thu, SkRect::MakeXYWH(316, 92, 52, 24), "Thu"},
+    {SchedField::Fri, SkRect::MakeXYWH(374, 92, 52, 24), "Fri"},
+    {SchedField::Sat, SkRect::MakeXYWH(432, 92, 52, 24), "Sat"},
+    {SchedField::Action, SkRect::MakeXYWH(84, 128, 176, 26), "On finish"},
+    {SchedField::Command, SkRect::MakeXYWH(84, 164, 356, 26), "Command"},
+    {SchedField::Browse, SkRect::MakeXYWH(448, 164, 36, 26), "..."},
+    {SchedField::StartQueue, SkRect::MakeXYWH(196, 240, 108, 28), "Start Queue"},
+    {SchedField::StopQueue, SkRect::MakeXYWH(312, 240, 108, 28), "Stop Queue"},
+    {SchedField::Save, SkRect::MakeXYWH(244, 324, 76, 28), "Save"},
+    {SchedField::Cancel, SkRect::MakeXYWH(328, 324, 76, 28), "Cancel"},
+    {SchedField::Apply, SkRect::MakeXYWH(412, 324, 72, 28), "Apply"},
+},};
+
+[[nodiscard]] const SchedDef& SchedInfo(SchedField field) noexcept {
+    for (const auto& def : kSchedDefs) {
+        if (def.id == field) {
+            return def;
+        }
+    }
+    return kSchedDefs.front();
 }
 
-[[nodiscard]] std::optional<std::uint16_t> ParseHhMm(std::string_view sv) noexcept {
-    const auto colon = sv.find(':');
-    if (colon == std::string_view::npos) {
-        return std::nullopt;
+[[nodiscard]] int DayIndexFor(SchedField field) noexcept {
+    switch (field) {
+    case SchedField::Sun: return 0;
+    case SchedField::Mon: return 1;
+    case SchedField::Tue: return 2;
+    case SchedField::Wed: return 3;
+    case SchedField::Thu: return 4;
+    case SchedField::Fri: return 5;
+    case SchedField::Sat: return 6;
+    default: return -1;
     }
-    int hh = -1;
-    int mm = -1;
-    const auto* a = sv.data();
-    if (std::from_chars(a, a + colon, hh).ptr != a + colon) {
-        return std::nullopt;
-    }
-    if (std::from_chars(a + colon + 1U, a + sv.size(), mm).ptr != a + sv.size()) {
-        return std::nullopt;
-    }
-    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) {
-        return std::nullopt;
-    }
-    return static_cast<std::uint16_t>(hh * 60 + mm);
 }
 
 } // namespace
 
 bool SchedulerDialog::Open(HWND owner, bool dark_title_bar) {
-    if (IsOpen()) {
-        host_.Window().ShowAndRestore();
-        return true;
-    }
-    const auto s = engine_.Settings().scheduler;
-    enabled_ = s.enabled;
-    days_mask_ = s.days_mask;
-    start_input_.SetText(FormatMinute(s.start_minute));
-    start_input_.Blur();
-    stop_input_.SetText(FormatMinute(s.stop_minute));
-    stop_input_.Blur();
-    cmd_input_.SetText(s.post_command);
-    cmd_input_.Blur();
+    form_ = SchedulerForm(engine_.Settings());
     action_dd_ = DropdownState{};
     action_dd_.id = 1;
     action_dd_.options.assign(kActionLabels.begin(), kActionLabels.end());
-    action_dd_.selected_index = static_cast<std::size_t>(s.post_action);
-    if (action_dd_.selected_index >= action_dd_.options.size()) {
-        action_dd_.selected_index = 0;
-    }
+    action_dd_.selected_index = form_.action_index;
+    pressed_ = SchedField::None;
+    invalid_ = SchedField::None;
     error_text_.clear();
-    cursor_visible_ = true;
+    Focus(SchedField::Enable);
+
+    if (IsOpen()) {
+        host_.SetClearColor(palette_.bg_surface);
+        host_.Window().SetDarkTitleBar(dark_title_bar);
+        host_.Window().ShowAndRestore();
+        host_.RequestRedraw();
+        return true;
+    }
 
     host_.SetClearColor(palette_.bg_surface);
-
-    auto get_clip = [this]() { return Win32Window::GetClipboardText(host_.Window().Hwnd()); };
-    auto set_clip = [this](std::string_view sv) {
-        Win32Window::SetClipboardText(host_.Window().Hwnd(), sv);
-    };
-
     Win32Callbacks cb;
-    cb.on_cursor_tick = [this]() {
-        cursor_visible_ = !cursor_visible_;
-        host_.RequestRedraw();
+    cb.on_cursor_tick = [this] {
+        if (Input(focus_) != nullptr) {
+            cursor_visible_ = !cursor_visible_;
+            host_.RequestRedraw();
+        }
     };
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
-        if (start_input_.mouse_selecting) {
-            (void)HandleTextInputMouseMove(start_input_, start_rect_, fonts_.ui, x, false, true);
-        }
-        if (stop_input_.mouse_selecting) {
-            (void)HandleTextInputMouseMove(stop_input_, stop_rect_, fonts_.ui, x, false, true);
-        }
-        if (cmd_input_.mouse_selecting) {
-            (void)HandleTextInputMouseMove(cmd_input_, cmd_rect_, fonts_.ui, x, false, true);
+        if (auto* input = Input(focus_); input != nullptr && input->mouse_selecting) {
+            (void)HandleTextInputMouseMove(*input, FieldRect(focus_), fonts_.ui, x, false, true);
         }
         host_.RequestRedraw();
     };
@@ -94,119 +106,31 @@ bool SchedulerDialog::Open(HWND owner, bool dark_title_bar) {
         if (btn != MouseButton::Left) {
             return;
         }
+        mouse_x_ = x;
+        mouse_y_ = y;
         if (down) {
-            if (action_dd_.open) {
-                if (const auto hit = action_dd_.HitTestItem(x, y)) {
-                    action_dd_.selected_index = *hit;
-                    action_dd_.Close();
-                    host_.RequestRedraw();
-                    return;
-                }
-                action_dd_.Close();
-            }
-
-            const std::array<std::pair<TextInputState*, SkRect>, 3> inputs{{
-                {&start_input_, start_rect_},
-                {&stop_input_, stop_rect_},
-                {&cmd_input_, cmd_rect_},
-            }};
-            bool hit_inp = false;
-            for (auto& [inp, r] : inputs) {
-                if (!r.contains(x, y)) {
-                    inp->Blur();
-                } else {
-                    hit_inp =
-                        HandleTextInputMouseDown(*inp, r, fonts_.ui, x, y, false, true, shift);
-                }
-            }
-            if (hit_inp) {
-                cursor_visible_ = true;
-                host_.Window().ResetCursorTimer(530);
-                host_.RequestRedraw();
-                return;
-            }
-            if (action_rect_.contains(x, y)) {
-                action_dd_.open = !action_dd_.open;
-                if (action_dd_.open) {
-                    LayoutDropdownPopup(action_dd_, FromSkRect(action_rect_),
-                                        host_.LogicalWidth(), host_.LogicalHeight(), 24.0F);
-                }
-                host_.RequestRedraw();
-                return;
-            }
-            host_.RequestRedraw();
-            return;
+            MouseDown(x, y, shift);
+        } else {
+            MouseUp(x, y);
         }
-
-        start_input_.mouse_selecting = false;
-        stop_input_.mouse_selecting = false;
-        cmd_input_.mouse_selecting = false;
-
-        if (enabled_rect_.contains(x, y)) {
-            enabled_ = !enabled_;
-            host_.RequestRedraw();
-            return;
-        }
-        for (std::size_t d = 0; d < 7U; ++d) {
-            if (day_rects_[d].contains(x, y)) {
-                days_mask_ ^= static_cast<std::uint8_t>(1U << d);
-                host_.RequestRedraw();
-                return;
-            }
-        }
-        if (start_queue_btn_.contains(x, y)) {
-            engine_.StartQueue();
-            host_.RequestRedraw();
-        } else if (stop_queue_btn_.contains(x, y)) {
-            engine_.StopQueue();
-            host_.RequestRedraw();
-        } else if (save_btn_.contains(x, y)) {
-            Save();
-        } else if (cancel_btn_.contains(x, y)) {
-            Close();
-        }
+        host_.RequestRedraw();
     };
-    cb.on_key = [this, get_clip, set_clip](std::uint32_t vk, bool down, bool ctrl, bool shift,
-                                           bool) {
-        if (!down) {
-            return;
-        }
-        if (vk == VK_ESCAPE) {
-            Close();
-            return;
-        }
-        if (vk == VK_TAB) {
-            const std::array<TextInputState*, 3> order{&start_input_, &stop_input_, &cmd_input_};
-            (void)CycleTextInputFocus(order, shift);
-            cursor_visible_ = true;
+    cb.on_key = [this](std::uint32_t vk, bool down, bool ctrl, bool shift, bool) {
+        if (down) {
+            Key(vk, ctrl, shift);
             host_.RequestRedraw();
-            return;
-        }
-        if (vk == VK_RETURN) {
-            Save();
-            return;
-        }
-        for (auto* inp : {&start_input_, &stop_input_, &cmd_input_}) {
-            if (inp->focused &&
-                HandleTextInputKey(*inp, vk, ctrl, shift, {get_clip, set_clip}, nullptr)) {
-                cursor_visible_ = true;
-                host_.RequestRedraw();
-                break;
-            }
         }
     };
     cb.on_char = [this](std::uint32_t cp) {
-        if (cp < 0x20U || cp == 0x7FU) {
+        auto* input = Input(focus_);
+        if (input == nullptr || !Enabled(focus_) || cp < 0x20U || cp == 0x7FU) {
             return;
         }
-        for (auto* inp : {&start_input_, &stop_input_, &cmd_input_}) {
-            if (inp->focused) {
-                inp->InsertChar(cp);
-                cursor_visible_ = true;
-                host_.RequestRedraw();
-                break;
-            }
-        }
+        input->InsertChar(cp);
+        cursor_visible_ = true;
+        invalid_ = SchedField::None;
+        error_text_.clear();
+        host_.RequestRedraw();
     };
 
     HostRenderCallbacks rcb;
@@ -220,11 +144,12 @@ bool SchedulerDialog::Open(HWND owner, bool dark_title_bar) {
     opts.dark_title_bar = dark_title_bar;
     opts.owner = owner;
 
-    const bool ok = host_.Create(L"Scheduler", 480, 340, std::move(cb), std::move(rcb), opts);
-    if (ok) {
-        host_.Window().ResetCursorTimer(530);
+    const bool ok = host_.Create(L"Scheduler", 500, 360, std::move(cb), std::move(rcb), opts);
+    if (!ok) {
+        return false;
     }
-    return ok;
+    host_.Window().ResetCursorTimer(530);
+    return true;
 }
 
 void SchedulerDialog::Close() noexcept { host_.Destroy(); }
@@ -236,114 +161,331 @@ void SchedulerDialog::UpdatePalette(const ThemePalette& palette, bool dark_title
     host_.RequestRedraw();
 }
 
-void SchedulerDialog::Save() {
-    const auto st = ParseHhMm(start_input_.text);
-    const auto sp = ParseHhMm(stop_input_.text);
-    if (!st || !sp) {
-        error_text_ = "Times must be valid 24-hour HH:MM values.";
-        host_.RequestRedraw();
-        return;
-    }
-    auto next = engine_.Settings();
-    next.scheduler.enabled = enabled_;
-    next.scheduler.start_minute = *st;
-    next.scheduler.stop_minute = *sp;
-    next.scheduler.days_mask = days_mask_;
-    next.scheduler.post_action = static_cast<PostQueueAction>(action_dd_.selected_index);
-    next.scheduler.post_command = cmd_input_.text;
-
-    if (const auto res = engine_.UpdateSettings(std::move(next)); !res) {
-        error_text_ = res.error().message;
-        host_.RequestRedraw();
-        return;
-    }
-    Close();
+SkRect SchedulerDialog::FieldRect(SchedField field) noexcept {
+    return SchedInfo(field).rect;
 }
 
-void SchedulerDialog::Layout(float width, float height) noexcept {
-    const float m = DialogMetrics::kMargin;
-    enabled_rect_ = SkRect::MakeXYWH(m, 18.0F, 260.0F, 22.0F);
-    start_rect_ = SkRect::MakeXYWH(m + 96.0F, 52.0F, 92.0F, DialogMetrics::kInputH);
-    stop_rect_ = SkRect::MakeXYWH(start_rect_.right() + 74.0F, 52.0F, 92.0F,
-                                  DialogMetrics::kInputH);
-
-    float dx = m;
-    const float dw = (width - m * 2.0F - 36.0F) / 7.0F;
-    for (std::size_t i = 0; i < 7U; ++i) {
-        day_rects_[i] = SkRect::MakeXYWH(dx, 92.0F, dw, 24.0F);
-        dx += dw + 6.0F;
+TextInputState* SchedulerDialog::Input(SchedField field) noexcept {
+    switch (field) {
+    case SchedField::Start: return &form_.start;
+    case SchedField::Stop: return &form_.stop;
+    case SchedField::Command: return &form_.command;
+    default: return nullptr;
     }
+}
 
-    action_rect_ = SkRect::MakeXYWH(m + 120.0F, 132.0F, 180.0F, DialogMetrics::kInputH);
-    cmd_rect_ = SkRect::MakeXYWH(m + 120.0F, 168.0F, width - m * 2.0F - 120.0F,
-                                 DialogMetrics::kInputH);
+bool SchedulerDialog::Enabled(SchedField field) const {
+    if (DayIndexFor(field) >= 0) {
+        return form_.enabled;
+    }
+    switch (field) {
+    case SchedField::Start:
+    case SchedField::Stop:
+    case SchedField::Action: return form_.enabled;
+    case SchedField::Command:
+    case SchedField::Browse: return form_.enabled && form_.IsRunCommand();
+    case SchedField::StartQueue: {
+        const auto snap = engine_.Snapshot();
+        return !snap || !snap->queue_running;
+    }
+    case SchedField::StopQueue: {
+        const auto snap = engine_.Snapshot();
+        return snap && snap->queue_running;
+    }
+    case SchedField::Apply: return form_.Changed();
+    default: return field != SchedField::None;
+    }
+}
 
-    start_queue_btn_ = SkRect::MakeXYWH(m, 214.0F, 124.0F, DialogMetrics::kButtonH);
-    stop_queue_btn_ = SkRect::MakeXYWH(m + 134.0F, 214.0F, 124.0F, DialogMetrics::kButtonH);
+void SchedulerDialog::Focus(SchedField field, bool select_all) {
+    if (auto* old = Input(focus_); old != nullptr && field != focus_) {
+        old->Blur();
+    }
+    focus_ = field;
+    if (auto* input = Input(field); input != nullptr) {
+        input->Focus(select_all);
+        cursor_visible_ = true;
+    }
+}
 
-    const auto [primary, cancel] = ComputeDialogFooterButtons(width, height, 88.0F, 88.0F);
-    save_btn_ = ToSkRect(primary);
-    cancel_btn_ = ToSkRect(cancel);
+void SchedulerDialog::Activate(SchedField field) {
+    error_text_.clear();
+    invalid_ = SchedField::None;
+    if (const int day = DayIndexFor(field); day >= 0) {
+        form_.ToggleDay(static_cast<std::size_t>(day));
+        return;
+    }
+    switch (field) {
+    case SchedField::Enable: form_.enabled = !form_.enabled; break;
+    case SchedField::Action:
+        if (action_dd_.open) {
+            form_.action_index = action_dd_.selected_index;
+            action_dd_.Close();
+        } else {
+            action_dd_.selected_index = form_.action_index;
+            LayoutDropdownPopup(action_dd_, FromSkRect(FieldRect(SchedField::Action)), 500.0F,
+                                360.0F);
+        }
+        break;
+    case SchedField::Browse:
+        if (const auto path = Win32Window::BrowseFileDialog(
+                host_.Window().Hwnd(), L"Select Post-Download Command",
+                L"Executables and Scripts (*.exe;*.bat;*.cmd;*.ps1)", L"*.exe;*.bat;*.cmd;*.ps1")) {
+            form_.command.SetText(WideToUtf8(path->wstring()).value_or(""));
+        }
+        break;
+    case SchedField::StartQueue: engine_.StartQueue(); break;
+    case SchedField::StopQueue: engine_.StopQueue(); break;
+    case SchedField::Save: Save(true); return;
+    case SchedField::Apply: Save(false); return;
+    case SchedField::Cancel: Close(); return;
+    default: break;
+    }
+}
+
+void SchedulerDialog::Save(bool close_after) {
+    if (!form_.Changed()) {
+        if (close_after) {
+            Close();
+        }
+        return;
+    }
+    const SchedField bad = form_.Invalid();
+    if (bad != SchedField::None) {
+        invalid_ = bad;
+        Focus(bad == SchedField::Days ? SchedField::Sun : bad, Input(bad) != nullptr);
+        switch (bad) {
+        case SchedField::Start:
+        case SchedField::Stop: error_text_ = "Enter valid 24-hour HH:MM times."; break;
+        case SchedField::Days: error_text_ = "Select at least one active day."; break;
+        case SchedField::Command: error_text_ = "Enter a post-download command."; break;
+        default: break;
+        }
+        return;
+    }
+    const auto next = form_.Build(engine_.Settings());
+    if (!next.has_value()) {
+        return;
+    }
+    if (const auto res = engine_.UpdateSettings(*next); !res) {
+        error_text_ = res.error().message;
+        return;
+    }
+    if (close_after) {
+        Close();
+        return;
+    }
+    form_ = SchedulerForm(*next);
+    action_dd_.selected_index = form_.action_index;
+}
+
+void SchedulerDialog::MouseDown(float x, float y, bool shift) {
+    pressed_ = SchedField::None;
+    if (action_dd_.open) {
+        if (const auto index = action_dd_.HitTestItem(x, y)) {
+            form_.action_index = *index;
+            action_dd_.selected_index = *index;
+            action_dd_.Close();
+            invalid_ = SchedField::None;
+            error_text_.clear();
+            return;
+        }
+        action_dd_.Close();
+        if (FieldRect(SchedField::Action).contains(x, y)) {
+            return;
+        }
+    }
+    for (const auto& def : kSchedDefs) {
+        if (def.rect.contains(x, y)) {
+            if (!Enabled(def.id)) {
+                return;
+            }
+            Focus(def.id, false);
+            if (auto* input = Input(def.id); input != nullptr) {
+                (void)HandleTextInputMouseDown(*input, def.rect, fonts_.ui, x, y, false, true,
+                                               shift);
+            } else if (def.id == SchedField::Action) {
+                Activate(def.id);
+            } else {
+                pressed_ = def.id;
+            }
+            return;
+        }
+    }
+}
+
+void SchedulerDialog::MouseUp(float x, float y) {
+    if (auto* input = Input(focus_); input != nullptr) {
+        input->mouse_selecting = false;
+    }
+    const SchedField released = pressed_;
+    pressed_ = SchedField::None;
+    if (released != SchedField::None && Enabled(released) && FieldRect(released).contains(x, y)) {
+        Activate(released);
+    }
+}
+
+void SchedulerDialog::CycleFocus(bool shift) {
+    std::size_t idx = 0;
+    for (std::size_t i = 0; i < kSchedDefs.size(); ++i) {
+        if (kSchedDefs.at(i).id == focus_) {
+            idx = i;
+            break;
+        }
+    }
+    for (std::size_t step = 0; step < kSchedDefs.size(); ++step) {
+        idx = shift ? ((idx + kSchedDefs.size() - 1U) % kSchedDefs.size())
+                    : ((idx + 1U) % kSchedDefs.size());
+        const SchedField candidate = kSchedDefs.at(idx).id;
+        if (Enabled(candidate)) {
+            Focus(candidate, Input(candidate) != nullptr);
+            return;
+        }
+    }
+}
+
+void SchedulerDialog::EditKey(TextInputState& input, std::uint32_t key, bool ctrl, bool shift) {
+    auto* const hwnd = host_.Window().Hwnd();
+    const TextInputKeyCallbacks clipboard{
+        .get_clipboard = [hwnd] { return Win32Window::GetClipboardText(hwnd); },
+        .set_clipboard =
+            [hwnd](std::string_view value) { Win32Window::SetClipboardText(hwnd, value); },
+    };
+    bool modified = false;
+    if (HandleTextInputKey(input, key, ctrl, shift, clipboard, &modified)) {
+        cursor_visible_ = true;
+        if (modified) {
+            invalid_ = SchedField::None;
+            error_text_.clear();
+        }
+    }
+}
+
+void SchedulerDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
+    if (key == VK_ESCAPE) {
+        if (action_dd_.open) {
+            action_dd_.Close();
+        } else {
+            Close();
+        }
+        return;
+    }
+    if (action_dd_.open && (key == VK_UP || key == VK_DOWN || key == VK_RETURN)) {
+        if (key == VK_RETURN) {
+            form_.action_index = action_dd_.selected_index;
+            action_dd_.Close();
+        } else if (!action_dd_.options.empty()) {
+            const std::size_t n = action_dd_.options.size();
+            action_dd_.selected_index = (key == VK_DOWN) ? ((action_dd_.selected_index + 1U) % n)
+                                                         : ((action_dd_.selected_index + n - 1U) % n);
+        }
+        return;
+    }
+    if (key == VK_TAB) {
+        CycleFocus(shift);
+        return;
+    }
+    if (key == VK_RETURN) {
+        if (focus_ == SchedField::Cancel) {
+            Close();
+        } else if (focus_ == SchedField::Apply) {
+            Save(false);
+        } else if (focus_ == SchedField::StartQueue || focus_ == SchedField::StopQueue ||
+                   focus_ == SchedField::Browse) {
+            Activate(focus_);
+        } else {
+            Save(true);
+        }
+        return;
+    }
+    if (auto* input = Input(focus_); input != nullptr) {
+        EditKey(*input, key, ctrl, shift);
+        return;
+    }
+    if (key == VK_SPACE && Enabled(focus_)) {
+        Activate(focus_);
+    }
+}
+
+void SchedulerDialog::DrawSingleField(SkCanvas* canvas, SchedField id, SkRect rect,
+                                      const char* label) {
+    const bool enabled = Enabled(id);
+    const bool hover = enabled && rect.contains(mouse_x_, mouse_y_);
+    if (id == SchedField::Enable) {
+        DrawCheckbox(canvas, rect, form_.enabled, label, fonts_.ui, palette_);
+        return;
+    }
+    if (const int day = DayIndexFor(id); day >= 0) {
+        const bool on =
+            (form_.days_mask & static_cast<std::uint8_t>(1U << static_cast<unsigned>(day))) != 0U;
+        DrawToolbarButton(canvas, rect, label, fonts_.caption, palette_, hover, false, enabled,
+                          on && enabled);
+        return;
+    }
+    if (auto* input = Input(id); input != nullptr) {
+        const SkFont& f = (id == SchedField::Command) ? fonts_.ui : fonts_.mono;
+        DrawSearchInput(canvas, rect, *input, f, palette_, cursor_visible_, false, enabled);
+        return;
+    }
+    if (id == SchedField::Action) {
+        DrawDropdownTrigger(canvas, rect, kActionLabels.at(form_.action_index), fonts_.ui, palette_,
+                            hover, action_dd_.open, enabled);
+        return;
+    }
+    const bool down = pressed_ == id && hover;
+    const bool primary = (id == SchedField::Save);
+    DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !down, down, enabled,
+                      primary);
 }
 
 void SchedulerDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
     if (canvas == nullptr) {
         return;
     }
-    Layout(width, height);
-
-    DrawCheckbox(canvas, enabled_rect_, enabled_, "Enable scheduled queue window", fonts_.ui_bold,
-                 palette_);
-
-    DrawTextBox(canvas, "Start (HH:MM):", fonts_.ui, palette_.text_secondary,
-                SkRect::MakeLTRB(DialogMetrics::kMargin, start_rect_.top(),
-                                 start_rect_.left() - 6.0F, start_rect_.bottom()),
+    const ColorRgba lbl_col = form_.enabled ? palette_.text_secondary : palette_.text_muted;
+    DrawTextBox(canvas, "Start", fonts_.ui, lbl_col, SkRect::MakeXYWH(16.0F, 52.0F, 62.0F, 26.0F),
                 TextAlign::Left, false);
-    DrawSearchInput(canvas, start_rect_, start_input_, fonts_.mono, palette_, cursor_visible_,
-                    false);
+    DrawTextBox(canvas, "Stop", fonts_.ui, lbl_col, SkRect::MakeXYWH(172.0F, 52.0F, 36.0F, 26.0F),
+                TextAlign::Left, false);
+    DrawTextBox(canvas, "Days", fonts_.ui, lbl_col, SkRect::MakeXYWH(16.0F, 92.0F, 62.0F, 24.0F),
+                TextAlign::Left, false);
+    DrawTextBox(canvas, "On finish", fonts_.ui, lbl_col,
+                SkRect::MakeXYWH(16.0F, 128.0F, 62.0F, 26.0F), TextAlign::Left, false);
+    const ColorRgba cmd_col =
+        (form_.enabled && form_.IsRunCommand()) ? palette_.text_secondary : palette_.text_muted;
+    DrawTextBox(canvas, "Command", fonts_.ui, cmd_col,
+                SkRect::MakeXYWH(16.0F, 164.0F, 62.0F, 26.0F), TextAlign::Left, false);
 
-    DrawTextBox(canvas, "Stop:", fonts_.ui, palette_.text_secondary,
-                SkRect::MakeLTRB(start_rect_.right() + 12.0F, stop_rect_.top(),
-                                 stop_rect_.left() - 6.0F, stop_rect_.bottom()),
-                TextAlign::Right, false);
-    DrawSearchInput(canvas, stop_rect_, stop_input_, fonts_.mono, palette_, cursor_visible_, false);
-
-    for (std::size_t i = 0; i < 7U; ++i) {
-        const bool on = (days_mask_ & static_cast<std::uint8_t>(1U << i)) != 0U;
-        DrawCheckbox(canvas, day_rects_[i], on, kDayLabels[i], fonts_.caption, palette_);
+    if (const std::string summary = form_.WindowSummary(); !summary.empty()) {
+        DrawTextBox(canvas, summary, fonts_.caption, palette_.text_muted,
+                    SkRect::MakeXYWH(300.0F, 52.0F, 184.0F, 26.0F), TextAlign::Left, true);
     }
 
-    DrawTextBox(canvas, "On queue finish:", fonts_.ui, palette_.text_secondary,
-                SkRect::MakeLTRB(DialogMetrics::kMargin, action_rect_.top(),
-                                 action_rect_.left() - 6.0F, action_rect_.bottom()),
-                TextAlign::Left, false);
-    DrawDropdownTrigger(canvas, action_rect_,
-                        action_dd_.selected_index < action_dd_.options.size()
-                            ? action_dd_.options[action_dd_.selected_index]
-                            : "None",
-                        fonts_.ui, palette_, action_rect_.contains(mouse_x_, mouse_y_),
-                        action_dd_.open);
-
-    DrawTextBox(canvas, "Post command:", fonts_.ui, palette_.text_secondary,
-                SkRect::MakeLTRB(DialogMetrics::kMargin, cmd_rect_.top(), cmd_rect_.left() - 6.0F,
-                                 cmd_rect_.bottom()),
-                TextAlign::Left, false);
-    DrawSearchInput(canvas, cmd_rect_, cmd_input_, fonts_.ui, palette_, cursor_visible_, false);
+    SkPaint sep;
+    sep.setColor(ToSkColor(palette_.border_subtle));
+    sep.setStrokeWidth(1.0F);
+    canvas->drawLine(16.0F, 212.5F, width - 16.0F, 212.5F, sep);
 
     const auto snap = engine_.Snapshot();
-    const bool queue_running = snap && snap->queue_running;
-    DrawToolbarButton(canvas, start_queue_btn_, "Start Queue", fonts_.ui, palette_,
-                      start_queue_btn_.contains(mouse_x_, mouse_y_), false, !queue_running, false);
-    DrawToolbarButton(canvas, stop_queue_btn_, "Stop Queue", fonts_.ui, palette_,
-                      stop_queue_btn_.contains(mouse_x_, mouse_y_), false, queue_running, false);
+    const bool running = snap && snap->queue_running;
+    DrawTextBox(canvas, running ? "Queue: Running" : "Queue: Stopped", fonts_.ui,
+                running ? palette_.status_completed : palette_.text_secondary,
+                SkRect::MakeXYWH(16.0F, 240.0F, 172.0F, 28.0F), TextAlign::Left, true);
 
-    DrawClassicDialogFooter(canvas, width, height, palette_, error_text_, &fonts_.caption,
-                            save_btn_.left() - 8.0F);
-    DrawToolbarButton(canvas, save_btn_, "Save", fonts_.ui, palette_,
-                      save_btn_.contains(mouse_x_, mouse_y_), false, true, true);
-    DrawToolbarButton(canvas, cancel_btn_, "Cancel", fonts_.ui, palette_,
-                      cancel_btn_.contains(mouse_x_, mouse_y_), false, true, false);
+    DrawClassicDialogFooter(canvas, width, height, palette_, error_text_, &fonts_.ui,
+                            SchedInfo(SchedField::Save).rect.left() - 8.0F);
 
+    for (const auto& def : kSchedDefs) {
+        DrawSingleField(canvas, def.id, def.rect, def.label);
+    }
+
+    if (invalid_ != SchedField::None && invalid_ != SchedField::Days) {
+        SkPaint err;
+        err.setStyle(SkPaint::kStroke_Style);
+        err.setStrokeWidth(1.0F);
+        err.setColor(ToSkColor(palette_.status_error));
+        canvas->drawRect(FieldRect(invalid_).makeOutset(0.5F, 0.5F), err);
+    }
     DrawDropdownPopup(canvas, action_dd_, mouse_x_, mouse_y_, fonts_.ui, palette_);
 }
 
