@@ -60,6 +60,7 @@ private:
     CompleteControl focus_{CompleteControl::Open};
     std::optional<CompleteControl> pressed_;
     bool cursor_visible_{true};
+    bool keyboard_focus_{false};
 
     SkRect folder_rect_{SkRect::MakeEmpty()};
     SkRect url_rect_{SkRect::MakeEmpty()};

@@ -145,6 +145,7 @@ private:
     std::vector<DownloadItemSnapshot> filtered_rows_;
     std::set<DownloadId> selected_ids_;
     std::optional<DownloadId> anchor_id_;
+    std::optional<DownloadId> focused_row_id_;
 
     SidebarFilterKind active_filter_{SidebarFilterKind::All};
     std::string active_category_;

@@ -83,6 +83,174 @@ void DrawTextBox(SkCanvas* canvas, std::string_view text, const SkFont& font, Co
                            BaselineY(font, rect), font, paint);
 }
 
+std::vector<std::string> WrapText(std::string_view text, const SkFont& font, float max_width) {
+    std::vector<std::string> lines;
+    if (text.empty()) {
+        return lines;
+    }
+    if (max_width <= 4.0F) {
+        lines.emplace_back(text);
+        return lines;
+    }
+    const auto measure = [&](std::string_view s) {
+        return s.empty() ? 0.0F : font.measureText(s.data(), s.size(), SkTextEncoding::kUTF8);
+    };
+    const auto next_cp_end = [](std::string_view s, std::size_t pos) {
+        std::size_t end = pos + 1U;
+        while (end < s.size() && (static_cast<unsigned char>(s.at(end)) & 0xC0U) == 0x80U) {
+            ++end;
+        }
+        return end;
+    };
+    const auto push_hard_wrapped = [&](std::string_view token) {
+        std::size_t pos = 0U;
+        while (pos < token.size()) {
+            std::size_t best = next_cp_end(token, pos);
+            std::size_t cur = best;
+            while (cur < token.size()) {
+                const std::size_t next = next_cp_end(token, cur);
+                if (measure(token.substr(pos, next - pos)) > max_width) {
+                    break;
+                }
+                cur = next;
+                best = next;
+            }
+            lines.emplace_back(token.substr(pos, best - pos));
+            pos = best;
+        }
+    };
+
+    std::size_t para_start = 0U;
+    while (para_start <= text.size()) {
+        const std::size_t nl = text.find('\n', para_start);
+        std::string_view para =
+            (nl == std::string_view::npos) ? text.substr(para_start)
+                                           : text.substr(para_start, nl - para_start);
+        if (!para.empty() && para.back() == '\r') {
+            para.remove_suffix(1U);
+        }
+        if (para.empty()) {
+            lines.emplace_back();
+        } else {
+            std::string current;
+            std::size_t i = 0U;
+            while (i < para.size()) {
+                while (i < para.size() && (para.at(i) == ' ' || para.at(i) == '\t')) {
+                    ++i;
+                }
+                if (i >= para.size()) {
+                    break;
+                }
+                std::size_t end = i;
+                while (end < para.size() && para.at(end) != ' ' && para.at(end) != '\t') {
+                    ++end;
+                }
+                const std::string_view word = para.substr(i, end - i);
+                i = end;
+                if (current.empty()) {
+                    if (measure(word) <= max_width) {
+                        current.assign(word);
+                    } else {
+                        push_hard_wrapped(word);
+                    }
+                } else {
+                    std::string candidate = current;
+                    candidate.push_back(' ');
+                    candidate.append(word);
+                    if (measure(candidate) <= max_width) {
+                        current = std::move(candidate);
+                    } else {
+                        lines.push_back(std::move(current));
+                        current.clear();
+                        if (measure(word) <= max_width) {
+                            current.assign(word);
+                        } else {
+                            push_hard_wrapped(word);
+                        }
+                    }
+                }
+            }
+            if (!current.empty()) {
+                lines.push_back(std::move(current));
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        para_start = nl + 1U;
+    }
+    return lines;
+}
+
+float DrawWrappedTextBox(SkCanvas* canvas, std::string_view text, const SkFont& font,
+                         ColorRgba color, SkRect rect, TextAlign align, VerticalAlign v_align,
+                         float line_height) {
+    if (canvas == nullptr || text.empty() || rect.width() <= 1.0F || rect.height() <= 1.0F) {
+        return 0.0F;
+    }
+    const auto lines = WrapText(text, font, rect.width());
+    if (lines.empty()) {
+        return 0.0F;
+    }
+    SkFontMetrics metrics{};
+    font.getMetrics(&metrics);
+    const float text_h = metrics.fDescent - metrics.fAscent;
+    const float lh =
+        (line_height > 0.0F) ? line_height : (std::ceil(text_h + metrics.fLeading) + 2.0F);
+    const float total_h = static_cast<float>(lines.size()) * lh;
+    float y = rect.top();
+    if (v_align == VerticalAlign::Center && total_h < rect.height()) {
+        y = rect.top() + ((rect.height() - total_h) * 0.5F);
+    }
+
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    paint.setColor(ToSkColor(color));
+
+    canvas->save();
+    canvas->clipRect(rect);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines.at(i);
+        const float line_top = y + (static_cast<float>(i) * lh);
+        if (line_top >= rect.bottom()) {
+            break;
+        }
+        if (!line.empty()) {
+            const float w = font.measureText(line.data(), line.size(), SkTextEncoding::kUTF8);
+            float x = rect.x();
+            if (align == TextAlign::Center) {
+                x = rect.x() + std::max(0.0F, (rect.width() - w) * 0.5F);
+            } else if (align == TextAlign::Right) {
+                x = rect.right() - w;
+            }
+            const float baseline =
+                std::round(line_top + ((lh - text_h) * 0.5F) - metrics.fAscent);
+            canvas->drawSimpleText(line.data(), line.size(), SkTextEncoding::kUTF8, std::round(x),
+                                   baseline, font, paint);
+        }
+    }
+    canvas->restore();
+    return total_h;
+}
+
+void DrawFocusRing(SkCanvas* canvas, SkRect rect, const ThemePalette& palette, float inset,
+                   float radius) {
+    if (canvas == nullptr || rect.isEmpty()) {
+        return;
+    }
+    SkRect ring = rect;
+    ring.inset(inset, inset);
+    if (ring.width() <= 1.0F || ring.height() <= 1.0F) {
+        return;
+    }
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    paint.setStyle(SkPaint::kStroke_Style);
+    paint.setStrokeWidth(1.0F);
+    paint.setColor(ToSkColor(palette.border_strong));
+    canvas->drawRRect(SkRRect::MakeRectXY(ring, radius, radius), paint);
+}
+
 void DrawToolbarButton(SkCanvas* canvas, SkRect rect, std::string_view label, const SkFont& font,
                        const ThemePalette& palette, bool hovered, bool active, bool enabled,
                        bool primary, bool destructive) {
@@ -718,9 +886,10 @@ void DrawClassicDialogFooter(SkCanvas* canvas, float win_w, float win_h,
         const float max_x = (error_max_x > DialogMetrics::kMargin + 16.0F)
                                 ? error_max_x
                                 : std::max(DialogMetrics::kMargin + 16.0F, win_w - 200.0F);
-        DrawTextBox(canvas, error_text, *error_font, palette.status_error,
-                    SkRect::MakeLTRB(DialogMetrics::kMargin, top, max_x, win_h), TextAlign::Left,
-                    true);
+        (void)DrawWrappedTextBox(canvas, error_text, *error_font, palette.status_error,
+                                 SkRect::MakeLTRB(DialogMetrics::kMargin, top + 2.0F, max_x,
+                                                  win_h - 2.0F),
+                                 TextAlign::Left, VerticalAlign::Center);
     }
 }
 

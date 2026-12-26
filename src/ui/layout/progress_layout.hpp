@@ -44,12 +44,12 @@ namespace rdm {
     }
 }
 
-enum class ProgressControl { None, Details, Toggle, Cancel, Hide, Decrease, Increase, Limit };
+enum class ProgressControl { None, Details, Toggle, Cancel, Hide };
 
 struct ProgressLayout {
     static constexpr int kWidth = 520;
-    static constexpr int kCompact = 232;
-    static constexpr int kExpanded = 432;
+    static constexpr int kCompact = 252;
+    static constexpr int kExpanded = 436;
     bool expanded{false};
     bool confirming_cancel{false};
 
@@ -59,19 +59,13 @@ struct ProgressLayout {
         using enum ProgressControl;
         switch (control) {
         case Details:
-            return {12, 196, 88, 28};
+            return {12, 216, 88, 28};
         case Toggle:
-            return {252, 196, 80, 28};
+            return {252, 216, 80, 28};
         case Cancel:
-            return {340, 196, 80, 28};
+            return {340, 216, 80, 28};
         case Hide:
-            return {428, 196, 80, 28};
-        case Decrease:
-            return {128, 392, 28, 28};
-        case Increase:
-            return {192, 392, 28, 28};
-        case Limit:
-            return {364, 392, 144, 28};
+            return {428, 216, 80, 28};
         case None:
             return {};
         }
@@ -89,12 +83,6 @@ struct ProgressLayout {
             return live;
         case Toggle:
             return live && (confirming_cancel || item.state != TaskState::Verifying);
-        case Decrease:
-            return expanded && live && item.max_connections > 1;
-        case Increase:
-            return expanded && live && item.max_connections < 32;
-        case Limit:
-            return expanded && live;
         case None:
             return false;
         }
@@ -125,9 +113,7 @@ struct ProgressLayout {
 
 private:
     static constexpr std::array kOrder{ProgressControl::Details, ProgressControl::Toggle,
-                                       ProgressControl::Cancel, ProgressControl::Hide,
-                                       ProgressControl::Decrease, ProgressControl::Increase,
-                                       ProgressControl::Limit};
+                                       ProgressControl::Cancel, ProgressControl::Hide};
 };
 
 } // namespace rdm

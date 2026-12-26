@@ -5,18 +5,12 @@
 #include "ui/widgets/segment_map.hpp"
 #include "ui/widgets/widgets.hpp"
 
-#include <algorithm>
-#include <array>
 #include <format>
 #include <utility>
 #include <windows.h>
 
 namespace rdm {
 namespace {
-
-constexpr std::array<std::uint64_t, 5> kSpeedPresets{
-    0ULL, 256ULL * 1024ULL, 1024ULL * 1024ULL, 5ULL * 1024ULL * 1024ULL, 10ULL * 1024ULL * 1024ULL,
-};
 
 [[nodiscard]] std::string_view StateLabel(TaskState s) noexcept {
     switch (s) {
@@ -75,6 +69,15 @@ bool ProgressWindow::Open(HWND owner, bool dark_title_bar, const DownloadItemSna
 
     host_.SetClearColor(palette_.bg_surface);
     Win32Callbacks cb;
+    cb.on_mouse_leave = [this] {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this] {
+        pressed_ = ProgressControl::None;
+        host_.RequestRedraw();
+    };
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
@@ -87,12 +90,8 @@ bool ProgressWindow::Open(HWND owner, bool dark_title_bar, const DownloadItemSna
         const auto control = layout_.HitTest(x, y);
         if (down) {
             pressed_ = ProgressControl::None;
-            if (limits_.open) {
-                if (const auto index = limits_.HitTestItem(x, y)) {
-                    ApplyLimit(*index);
-                }
-                limits_.Close();
-            } else if (layout_.Enabled(control, item_)) {
+            if (layout_.Enabled(control, item_)) {
+                keyboard_focus_ = false;
                 pressed_ = control;
                 focus_ = control;
             }
@@ -132,10 +131,6 @@ bool ProgressWindow::Open(HWND owner, bool dark_title_bar, const DownloadItemSna
     layout_ = {};
     focus_ = ProgressControl::None;
     pressed_ = ProgressControl::None;
-    limits_ = {};
-    for (const auto speed : kSpeedPresets) {
-        limits_.options.emplace_back(speed == 0 ? "Unlimited" : FormatSpeed(speed));
-    }
     const bool created = host_.Create(
         Utf8ToWide(ProgressTitle(item_)).value_or(L"Download Progress"),
         ProgressLayout::kWidth, layout_.Height(), std::move(cb), std::move(rcb), opts);
@@ -163,9 +158,6 @@ void ProgressWindow::UpdateFromSnapshot(const DownloadItemSnapshot& item, bool f
     if (!ConfirmProgressCancel(item_)) {
         layout_.confirming_cancel = false;
     }
-    if (!layout_.Enabled(ProgressControl::Limit, item_)) {
-        limits_.Close();
-    }
     if (const auto wt = Utf8ToWide(ProgressTitle(item_))) {
         host_.Window().SetWindowTitle(*wt);
     }
@@ -186,16 +178,6 @@ void ProgressWindow::UpdatePalette(const ThemePalette& palette, bool dark_title_
     host_.SetClearColor(palette_.bg_surface);
     host_.Window().SetDarkTitleBar(dark_title_bar);
     host_.RequestRedraw();
-}
-
-void ProgressWindow::ApplyLimit(std::size_t index) {
-    if (index < kSpeedPresets.size() && layout_.Enabled(ProgressControl::Limit, item_)) {
-        const auto speed = kSpeedPresets.at(index);
-        if (engine_.SetDownloadSpeedLimit(id_, speed)) {
-            item_.speed_limit_bps = speed;
-        }
-    }
-    limits_.Close();
 }
 
 void ProgressWindow::Activate(ProgressControl control) {
@@ -228,22 +210,6 @@ void ProgressWindow::Activate(ProgressControl control) {
         }
         break;
     }
-    case Decrease:
-    case Increase: {
-        const auto next = control == Increase ? item_.max_connections + 1U : item_.max_connections - 1U;
-        if (engine_.SetDownloadMaxConnections(id_, next)) {
-            item_.max_connections = next;
-        }
-        break;
-    }
-    case Limit: {
-        const auto preset = std::ranges::find(kSpeedPresets, item_.speed_limit_bps);
-        limits_.selected_index = preset == kSpeedPresets.end() ? 0U :
-            static_cast<std::size_t>(std::distance(kSpeedPresets.begin(), preset));
-        LayoutDropdownPopup(limits_, ProgressLayout::Bounds(Limit), ProgressLayout::kWidth,
-                            ProgressLayout::kExpanded);
-        break;
-    }
     case Cancel:
         if (ConfirmProgressCancel(item_)) {
             layout_.confirming_cancel = true;
@@ -260,46 +226,23 @@ void ProgressWindow::Activate(ProgressControl control) {
 }
 
 void ProgressWindow::HandleKey(std::uint32_t key, bool shift) {
-    if (limits_.open) {
-        auto& index = limits_.selected_index;
-        switch (key) {
-        case VK_UP:
-            index = index == 0 ? 0 : index - 1;
-            break;
-        case VK_DOWN:
-            index = std::min(index + 1, kSpeedPresets.size() - 1);
-            break;
-        case VK_RETURN:
-        case VK_SPACE:
-            ApplyLimit(index);
-            break;
-        case VK_ESCAPE:
-        case VK_TAB:
-            limits_.Close();
-            break;
-        default:
-            break;
-        }
-        if (key != VK_TAB) {
-            return;
-        }
-    }
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         focus_ = layout_.Next(focus_, item_, shift);
     } else if (key == VK_ESCAPE) {
         if (!std::exchange(layout_.confirming_cancel, false)) {
             Close();
         }
-    } else if (key == VK_RETURN || key == VK_SPACE ||
-               (key == VK_DOWN && focus_ == ProgressControl::Limit)) {
+    } else if (key == VK_RETURN || key == VK_SPACE) {
         Activate(focus_);
     }
 }
 
 void ProgressWindow::DrawSummary(SkCanvas* canvas, float width) const {
     const float right = width - DialogMetrics::kMargin;
-    DrawTextBox(canvas, item_.url, fonts_.ui, palette_.text_secondary,
-                SkRect::MakeLTRB(12, 8, right, 28));
+    (void)DrawWrappedTextBox(canvas, item_.url, fonts_.ui, palette_.text_secondary,
+                             SkRect::MakeLTRB(12, 10, right, 46), TextAlign::Left,
+                             VerticalAlign::Top);
     const auto row = [&](float top, std::string_view label, std::string_view value) {
         DrawTextBox(canvas, label, fonts_.ui, palette_.text_secondary,
                     SkRect::MakeXYWH(12, top, 112, 20));
@@ -309,24 +252,27 @@ void ProgressWindow::DrawSummary(SkCanvas* canvas, float width) const {
     const auto fraction = ProgressFraction(item_);
     const bool transferring = item_.state == TaskState::Downloading;
     const bool pending = item_.state == TaskState::Queued || item_.state == TaskState::Starting;
-    row(36, "Status", StateLabel(item_.state));
+    row(56, "Status", StateLabel(item_.state));
     auto size = FormatBytes(item_.downloaded_bytes);
     if (fraction) {
         size += " of " + FormatBytes(item_.total_size.value_or(0));
     }
-    row(56, "Downloaded", size);
-    row(76, "Transfer rate", transferring ? FormatSpeed(item_.speed_bps) : "--");
-    row(96, "Time left", transferring && fraction ? FormatEta(item_.eta_seconds.value_or(0)) : "--");
+    row(76, "Downloaded", size);
+    row(96, "Transfer rate", transferring ? FormatSpeed(item_.speed_bps) : "--");
+    row(116, "Time left", transferring && fraction ? FormatEta(item_.eta_seconds.value_or(0)) : "--");
     const std::string_view support = item_.resumable ? "Yes" : "No";
-    row(116, "Resume support", pending ? "Checking..." : support);
-    row(136, "Connections", std::format("{} of {}", item_.active_connections, item_.max_connections));
+    row(136, "Resume support", pending ? "Checking..." : support);
+    row(156, "Connections", std::format("{} of {}", item_.active_connections, item_.max_connections));
 
-    const SkRect bar = SkRect::MakeLTRB(12, 160, right, 182);
+    const SkRect bar = SkRect::MakeLTRB(12, 180, right, 202);
+    const SkRect msg_box = SkRect::MakeLTRB(12, 178, right, 214);
     if (layout_.confirming_cancel) {
-        DrawTextBox(canvas, "Cancel download? This server may require restarting from the beginning.",
-                    fonts_.ui, palette_.text_primary, bar);
+        (void)DrawWrappedTextBox(
+            canvas, "Cancel download? This server may require restarting from the beginning.",
+            fonts_.ui, palette_.text_primary, msg_box, TextAlign::Left, VerticalAlign::Center);
     } else if (!item_.error_message.empty()) {
-        DrawTextBox(canvas, item_.error_message, fonts_.ui, palette_.text_primary, bar);
+        (void)DrawWrappedTextBox(canvas, item_.error_message, fonts_.ui, palette_.text_primary,
+                                 msg_box, TextAlign::Left, VerticalAlign::Center);
     } else if (fraction) {
         DrawProgressBar(canvas, bar, *fraction, StateColor(item_.state, palette_), fonts_.ui,
                         palette_, false);
@@ -341,12 +287,11 @@ void ProgressWindow::DrawButton(SkCanvas* canvas, ProgressControl control,
     const auto rect = ToSkRect(ProgressLayout::Bounds(control));
     const bool hovered = rect.contains(mouse_x_, mouse_y_);
     const bool enabled = layout_.Enabled(control, item_);
-    if (control == ProgressControl::Limit) {
-        DrawDropdownTrigger(canvas, rect, text, fonts_.ui, palette_, hovered, limits_.open, enabled);
-    } else {
-        const bool pressed = pressed_ == control && hovered && control != ProgressControl::Details;
-        DrawToolbarButton(canvas, rect, text, fonts_.ui, palette_, hovered && !pressed, pressed,
-                          enabled, control == ProgressControl::Toggle && !layout_.confirming_cancel);
+    const bool pressed = pressed_ == control && hovered && control != ProgressControl::Details;
+    DrawToolbarButton(canvas, rect, text, fonts_.ui, palette_, hovered && !pressed, pressed,
+                      enabled, control == ProgressControl::Toggle && !layout_.confirming_cancel);
+    if (keyboard_focus_ && enabled && focus_ == control) {
+        DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
     }
     if (control == ProgressControl::Details) {
         DrawTextBox(canvas, "Details", fonts_.ui, palette_.text_primary,
@@ -354,16 +299,10 @@ void ProgressWindow::DrawButton(SkCanvas* canvas, ProgressControl control,
         DrawIcon(canvas, layout_.expanded ? IconId::ChevronUp : IconId::ChevronDown,
                  SkRect::MakeXYWH(rect.right() - 24, rect.centerY() - 6, 12, 12),
                  palette_.text_secondary, 1.8F);
-    } else if (control == ProgressControl::Decrease || control == ProgressControl::Increase) {
-        const SkRect icon_box = SkRect::MakeXYWH(std::round(rect.centerX() - 7.0F),
-                                                 std::round(rect.centerY() - 7.0F), 14.0F, 14.0F);
-        DrawIcon(canvas, control == ProgressControl::Increase ? IconId::Plus : IconId::Minus,
-                 icon_box, enabled ? palette_.text_primary : palette_.text_muted, 1.8F);
     }
 }
 
 void ProgressWindow::DrawDetails(SkCanvas* canvas, float width) const {
-    using enum ProgressControl;
     const float right = width - DialogMetrics::kMargin;
     auto path = item_.final_path;
     if (path.empty()) {
@@ -373,26 +312,18 @@ void ProgressWindow::DrawDetails(SkCanvas* canvas, float width) const {
         DrawTextBox(canvas, text, fonts_.ui, palette_.text_secondary,
                     SkRect::MakeXYWH(12, top, 112, 20));
     };
-    label(240, "Save to");
-    DrawTextBox(canvas, WideToUtf8(path.native()).value_or(item_.filename), fonts_.ui,
-                palette_.text_primary, SkRect::MakeLTRB(128, 240, right, 260));
-    label(264, "File segments");
-    const auto map = SkRect::MakeLTRB(128, 264, right, 284);
+    label(262, "Save to");
+    (void)DrawWrappedTextBox(canvas, WideToUtf8(path.native()).value_or(item_.filename), fonts_.ui,
+                             palette_.text_primary, SkRect::MakeLTRB(128, 260, right, 296),
+                             TextAlign::Left, VerticalAlign::Top);
+    label(304, "File segments");
+    const auto map = SkRect::MakeLTRB(128, 304, right, 324);
     if (item_.segments.empty() || !ProgressFraction(item_)) {
         DrawTextBox(canvas, "Not available", fonts_.ui, palette_.text_secondary, map);
     } else {
         DrawSegmentMap(canvas, map, item_.total_size.value_or(0), item_.segments, palette_);
     }
-    chart_.Draw(canvas, SkRect::MakeLTRB(12, 292, right, 384), fonts_.ui, palette_);
-    label(396, "Max connections");
-    DrawButton(canvas, Decrease, {});
-    DrawTextBox(canvas, std::to_string(item_.max_connections), fonts_.ui, palette_.text_primary,
-                SkRect::MakeXYWH(156, 392, 36, 28), TextAlign::Center);
-    DrawButton(canvas, Increase, {});
-    DrawTextBox(canvas, "Speed limit", fonts_.ui, palette_.text_secondary,
-                SkRect::MakeXYWH(284, 392, 72, 28));
-    DrawButton(canvas, Limit, item_.speed_limit_bps == 0 ? "Unlimited" : FormatSpeed(item_.speed_limit_bps));
-    DrawDropdownPopup(canvas, limits_, mouse_x_, mouse_y_, fonts_.ui, palette_);
+    chart_.Draw(canvas, SkRect::MakeLTRB(12, 332, right, 424), fonts_.ui, palette_);
 }
 
 void ProgressWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {

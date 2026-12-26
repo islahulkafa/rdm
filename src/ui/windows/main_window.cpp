@@ -309,6 +309,17 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
             host_.RequestRedraw();
         }
     };
+    cb.on_mouse_leave = [this]() {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        hovered_menu_bar_idx_.reset();
+        hovered_toolbar_id_.reset();
+        hovered_sidebar_.reset();
+        hovered_row_.reset();
+        host_.Window().CancelHoverTimer();
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
@@ -386,17 +397,6 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                                                ui_state_.column_order)
                        .has_value()) {
             shape = CursorShape::SizeWE;
-        } else if (hovered_menu_bar_idx_.has_value() || HitTestCrashAction(x, y).has_value() ||
-                   (ui_state_.sidebar_visible && sidebar_close_rect_.contains(x, y)) ||
-                   (search_bar_visible_ && search_close_rect_.contains(x, y))) {
-            shape = CursorShape::Hand;
-        } else {
-            for (const auto& tb : toolbar_btns_) {
-                if (tb.enabled && tb.rect.contains(x, y)) {
-                    shape = CursorShape::Hand;
-                    break;
-                }
-            }
         }
         host_.Window().SetCursorShape(shape);
 
@@ -778,6 +778,132 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                     search_bar_visible_ = false;
                     search_input_.Blur();
                 }
+                host_.RequestRedraw();
+                return;
+            }
+        }
+        if (ctrl && !alt && (vk == 'A' || vk == 'a') && !filtered_rows_.empty()) {
+            selected_ids_.clear();
+            for (const auto& row : filtered_rows_) {
+                selected_ids_.insert(row.id);
+            }
+            anchor_id_ = filtered_rows_.front().id;
+            focused_row_id_ = filtered_rows_.front().id;
+            UpdateToolbarEnablement();
+            host_.RequestRedraw();
+            return;
+        }
+        if (!ctrl && !alt) {
+            std::optional<RowNavKey> nav_key;
+            switch (vk) {
+            case VK_UP:
+                nav_key = RowNavKey::Up;
+                break;
+            case VK_DOWN:
+                nav_key = RowNavKey::Down;
+                break;
+            case VK_PRIOR:
+                nav_key = RowNavKey::PageUp;
+                break;
+            case VK_NEXT:
+                nav_key = RowNavKey::PageDown;
+                break;
+            case VK_HOME:
+                nav_key = RowNavKey::Home;
+                break;
+            case VK_END:
+                nav_key = RowNavKey::End;
+                break;
+            default:
+                break;
+            }
+            if (nav_key.has_value() && !filtered_rows_.empty()) {
+                std::optional<std::size_t> current_idx;
+                if (focused_row_id_.has_value()) {
+                    for (std::size_t i = 0; i < filtered_rows_.size(); ++i) {
+                        if (filtered_rows_[i].id == *focused_row_id_) {
+                            current_idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (!current_idx.has_value() && !selected_ids_.empty()) {
+                    for (std::size_t i = 0; i < filtered_rows_.size(); ++i) {
+                        if (selected_ids_.contains(filtered_rows_[i].id)) {
+                            current_idx = i;
+                            break;
+                        }
+                    }
+                }
+                const auto page_rows = static_cast<std::size_t>(
+                    std::max(1.0F, std::floor(table_body_rect_.height() / kRowH)));
+                if (const auto next_idx = ComputeNextRowIndex(current_idx, filtered_rows_.size(),
+                                                              page_rows, *nav_key)) {
+                    ApplyRowSelectionClick(*next_idx, false, shift);
+                    focused_row_id_ = filtered_rows_[*next_idx].id;
+                    table_scroll_.offset_y = ScrollOffsetForRow(
+                        *next_idx, kRowH, table_scroll_.offset_y, table_body_rect_.height());
+                    host_.RequestRedraw();
+                    return;
+                }
+            }
+            if (vk == VK_RETURN && !selected_ids_.empty()) {
+                const auto sel = SelectedIds();
+                if (!sel.empty()) {
+                    const DownloadId target_id = focused_row_id_.has_value() &&
+                                                         selected_ids_.contains(*focused_row_id_)
+                                                     ? *focused_row_id_
+                                                     : sel.front();
+                    for (const auto& item : filtered_rows_) {
+                        if (item.id == target_id) {
+                            if (item.state == TaskState::Completed && !item.final_path.empty()) {
+                                (void)ShellOpenFile(item.final_path);
+                            } else if (actions_.on_open_progress) {
+                                actions_.on_open_progress(item.id);
+                            }
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+            if ((vk == VK_APPS || (shift && vk == VK_F10)) && !filtered_rows_.empty()) {
+                std::size_t target_idx = 0U;
+                bool found = false;
+                if (focused_row_id_.has_value()) {
+                    for (std::size_t i = 0; i < filtered_rows_.size(); ++i) {
+                        if (filtered_rows_[i].id == *focused_row_id_) {
+                            target_idx = i;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found && !selected_ids_.empty()) {
+                    for (std::size_t i = 0; i < filtered_rows_.size(); ++i) {
+                        if (selected_ids_.contains(filtered_rows_[i].id)) {
+                            target_idx = i;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (found) {
+                    const float ry = table_body_rect_.top() +
+                                     (static_cast<float>(target_idx) * kRowH) -
+                                     table_scroll_.offset_y + (kRowH * 0.5F);
+                    const float menu_y = std::clamp(ry, table_body_rect_.top() + 4.0F,
+                                                    table_body_rect_.bottom() - 4.0F);
+                    OpenContextMenuAt(table_body_rect_.left() + 36.0F, menu_y);
+                    host_.RequestRedraw();
+                    return;
+                }
+            }
+            if (vk == VK_ESCAPE && !selected_ids_.empty()) {
+                selected_ids_.clear();
+                anchor_id_.reset();
+                focused_row_id_.reset();
+                UpdateToolbarEnablement();
                 host_.RequestRedraw();
                 return;
             }
@@ -1388,6 +1514,7 @@ void MainWindow::ApplyRowSelectionClick(std::size_t row_idx, bool ctrl, bool shi
             for (std::size_t i = lo; i <= hi; ++i) {
                 selected_ids_.insert(filtered_rows_[i].id);
             }
+            focused_row_id_ = clicked_id;
             UpdateToolbarEnablement();
             return;
         }
@@ -1403,6 +1530,7 @@ void MainWindow::ApplyRowSelectionClick(std::size_t row_idx, bool ctrl, bool shi
         selected_ids_.insert(clicked_id);
     }
     anchor_id_ = clicked_id;
+    focused_row_id_ = clicked_id;
     UpdateToolbarEnablement();
 }
 
@@ -1750,10 +1878,7 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
             DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !pressed, pressed,
                               true);
             if (crash_focus_ == action) {
-                SkPaint focus;
-                focus.setColor(ToSkColor(palette_.border_strong));
-                focus.setStyle(SkPaint::kStroke_Style);
-                canvas->drawRect(rect.makeInset(2.5F, 2.5F), focus);
+                DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
             }
         };
         draw_button(CrashAction::Open, crash_open_rect_, "Open Crashes");
@@ -1990,8 +2115,9 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
                 search_input_.text.empty()
                     ? "No downloads in this view. Click Add URL (Ctrl+N) or drop a link here."
                     : "No downloads match the current filter.";
-            DrawTextBox(canvas, empty_msg, fonts_.ui, palette_.text_muted, table_body_rect_,
-                        TextAlign::Center, true);
+            (void)DrawWrappedTextBox(canvas, empty_msg, fonts_.ui, palette_.text_muted,
+                                     table_body_rect_.makeInset(24.0F, 16.0F), TextAlign::Center,
+                                     VerticalAlign::Center);
         } else {
             const VisibleRows vis = ComputeVisibleRows(filtered_rows_.size(), kRowH,
                                                        table_scroll_.offset_y,
@@ -2160,8 +2286,9 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         SkPaint ov;
         ov.setColor(ToSkColor(palette_.accent_primary, 48));
         canvas->drawRect(table_body_rect_, ov);
-        DrawTextBox(canvas, drag_hint_, fonts_.title, palette_.text_primary, table_body_rect_,
-                    TextAlign::Center, true);
+        (void)DrawWrappedTextBox(canvas, drag_hint_, fonts_.title, palette_.text_primary,
+                                 table_body_rect_.makeInset(24.0F, 16.0F), TextAlign::Center,
+                                 VerticalAlign::Center);
     }
 
     if (context_menu_open_) {

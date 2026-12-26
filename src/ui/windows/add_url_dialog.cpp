@@ -20,11 +20,11 @@ namespace rdm {
 namespace {
 
 constexpr int kDialogWidth = 560;
-constexpr int kCollapsedHeight = 216;
-constexpr int kExpandedHeight = 342;
-constexpr float kFieldH = 24.0F;
-constexpr float kFooterH = 46.0F;
-constexpr float kBtnH = 26.0F;
+constexpr int kCollapsedHeight = 226;
+constexpr int kExpandedHeight = 358;
+constexpr float kFieldH = 26.0F;
+constexpr float kFooterH = 44.0F;
+constexpr float kBtnH = 28.0F;
 
 constexpr std::array<const char*, 7> kCategoryOptions{"Auto",    "General", "Compressed",
                                                       "Documents", "Music",  "Programs",
@@ -131,16 +131,22 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
                 over_input = true;
             }
         }
-        CursorShape shape = CursorShape::Arrow;
-        if (over_input) {
-            shape = CursorShape::IBeam;
-        } else if (probe_btn_.contains(x, y) || browse_btn_.contains(x, y) ||
-                   cat_dd_rect_.contains(x, y) || adv_btn_.contains(x, y) ||
-                   download_btn_.contains(x, y) || queue_btn_.contains(x, y) ||
-                   cancel_btn_.contains(x, y) || (advanced_open_ && conn_dd_rect_.contains(x, y))) {
-            shape = CursorShape::Hand;
-        }
-        host_.Window().SetCursorShape(shape);
+        host_.Window().SetCursorShape(over_input ? CursorShape::IBeam : CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_mouse_leave = [this]() {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this]() {
+        url_input_.mouse_selecting = false;
+        filename_input_.mouse_selecting = false;
+        save_dir_input_.mouse_selecting = false;
+        checksum_input_.mouse_selecting = false;
+        user_input_.mouse_selecting = false;
+        pass_input_.mouse_selecting = false;
         host_.RequestRedraw();
     };
     cb.on_mouse_button = [this](MouseButton btn, bool down, float x, float y, bool, bool shift) {
@@ -492,7 +498,7 @@ void AddUrlDialog::Submit(bool start_immediately) {
 }
 
 void AddUrlDialog::Layout(float width, float height) noexcept {
-    constexpr float kPad = 14.0F;
+    constexpr float kPad = 16.0F;
     constexpr float kPreviewW = 120.0F;
     constexpr float kColGap = 14.0F;
     constexpr float kLabelW = 70.0F;
@@ -501,35 +507,35 @@ void AddUrlDialog::Layout(float width, float height) noexcept {
     const float left_right = preview_x - kColGap;
     const float field_x = kPad + kLabelW;
     const float field_w = std::max(120.0F, left_right - field_x);
-    float y = 14.0F;
+    float y = 16.0F;
 
     url_rect_ = SkRect::MakeXYWH(field_x, y, field_w - 34.0F, kFieldH);
     probe_btn_ = SkRect::MakeXYWH(url_rect_.right() + 4.0F, y, 30.0F, kFieldH);
-    y += 32.0F;
+    y += 34.0F;
 
     cat_dd_rect_ = SkRect::MakeXYWH(field_x, y, std::min(176.0F, field_w), kFieldH);
-    y += 32.0F;
+    y += 34.0F;
 
     filename_rect_ = SkRect::MakeXYWH(field_x, y, field_w, kFieldH);
-    y += 32.0F;
+    y += 34.0F;
 
     save_dir_rect_ = SkRect::MakeXYWH(field_x, y, field_w - 34.0F, kFieldH);
     browse_btn_ = SkRect::MakeXYWH(save_dir_rect_.right() + 4.0F, y, 30.0F, kFieldH);
 
-    preview_rect_ = SkRect::MakeLTRB(preview_x, 14.0F, width - kPad, save_dir_rect_.bottom());
+    preview_rect_ = SkRect::MakeLTRB(preview_x, 16.0F, width - kPad, save_dir_rect_.bottom());
 
     if (advanced_open_) {
         const float grp_top = save_dir_rect_.bottom() + 18.0F;
-        adv_group_rect_ = SkRect::MakeLTRB(kPad, grp_top, width - kPad, grp_top + 124.0F);
+        adv_group_rect_ = SkRect::MakeLTRB(kPad, grp_top, width - kPad, grp_top + 130.0F);
         const float adv_field_x = adv_group_rect_.left() + 92.0F;
         const float adv_field_w = std::max(120.0F, adv_group_rect_.right() - 12.0F - adv_field_x);
         float ay = grp_top + 20.0F;
 
         conn_dd_rect_ = SkRect::MakeXYWH(adv_field_x, ay, 118.0F, kFieldH);
-        ay += 32.0F;
+        ay += 34.0F;
 
         checksum_rect_ = SkRect::MakeXYWH(adv_field_x, ay, adv_field_w, kFieldH);
-        ay += 32.0F;
+        ay += 34.0F;
 
         const float auth_w = (adv_field_w - 8.0F) * 0.5F;
         user_rect_ = SkRect::MakeXYWH(adv_field_x, ay, auth_w, kFieldH);
@@ -564,7 +570,7 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
     };
 
     // Main left-column fields
-    draw_label(url_rect_, 14.0F, "URL");
+    draw_label(url_rect_, 16.0F, "URL");
     DrawSearchInput(canvas, url_rect_, url_input_, fonts_.ui, palette_, cursor_visible_, false);
     {
         const bool hov = probe_btn_.contains(mouse_x_, mouse_y_);
@@ -576,7 +582,7 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
                  probing_ ? palette_.text_muted : palette_.text_primary, 2.0F);
     }
 
-    draw_label(cat_dd_rect_, 14.0F, "Category");
+    draw_label(cat_dd_rect_, 16.0F, "Category");
     DrawDropdownTrigger(canvas, cat_dd_rect_,
                         category_dd_.selected_index < category_dd_.options.size()
                             ? category_dd_.options[category_dd_.selected_index]
@@ -584,11 +590,11 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
                         fonts_.ui, palette_, cat_dd_rect_.contains(mouse_x_, mouse_y_),
                         category_dd_.open);
 
-    draw_label(filename_rect_, 14.0F, "File name");
+    draw_label(filename_rect_, 16.0F, "File name");
     DrawSearchInput(canvas, filename_rect_, filename_input_, fonts_.ui, palette_, cursor_visible_,
                     false);
 
-    draw_label(save_dir_rect_, 14.0F, "Save to");
+    draw_label(save_dir_rect_, 16.0F, "Save to");
     DrawSearchInput(canvas, save_dir_rect_, save_dir_input_, fonts_.ui, palette_, cursor_visible_,
                     false);
     DrawToolbarButton(canvas, browse_btn_, "...", fonts_.ui, palette_,
@@ -597,10 +603,10 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
     // Inline error / probe failure message
     const std::string& inline_err = !error_text_.empty() ? error_text_ : probe_error_text_;
     if (!inline_err.empty()) {
-        DrawTextBox(canvas, inline_err, fonts_.caption, palette_.status_error,
-                    SkRect::MakeLTRB(14.0F, save_dir_rect_.bottom() + 4.0F, width - 14.0F,
-                                     save_dir_rect_.bottom() + 20.0F),
-                    TextAlign::Left, true);
+        (void)DrawWrappedTextBox(canvas, inline_err, fonts_.caption, palette_.status_error,
+                                 SkRect::MakeLTRB(16.0F, save_dir_rect_.bottom() + 4.0F,
+                                                  width - 16.0F, save_dir_rect_.bottom() + 34.0F),
+                                 TextAlign::Left, VerticalAlign::Top);
     }
 
     // Right-column IDM File Preview Sidebar
@@ -624,19 +630,22 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
         const float text_top = preview_rect_.top() + 64.0F;
         const std::string size_label =
             probe_size_text_.empty() ? "Ready" : probe_size_text_;
-        DrawTextBox(canvas, size_label, fonts_.ui, palette_.text_primary,
-                    SkRect::MakeLTRB(preview_rect_.left() + 6.0F, text_top,
-                                     preview_rect_.right() - 6.0F, text_top + 18.0F),
-                    TextAlign::Center, true);
+        const float size_h = DrawWrappedTextBox(
+            canvas, size_label, fonts_.ui, palette_.text_primary,
+            SkRect::MakeLTRB(preview_rect_.left() + 6.0F, text_top,
+                             preview_rect_.right() - 6.0F, text_top + 32.0F),
+            TextAlign::Center, VerticalAlign::Top);
 
         const std::string sub_label =
             !probe_resume_text_.empty() ? probe_resume_text_ : vis.type_label;
         const ColorRgba sub_color =
             probe_resumable_ ? palette_.status_downloading : palette_.text_muted;
-        DrawTextBox(canvas, sub_label, fonts_.ui, sub_color,
-                    SkRect::MakeLTRB(preview_rect_.left() + 6.0F, text_top + 18.0F,
-                                     preview_rect_.right() - 6.0F, text_top + 36.0F),
-                    TextAlign::Center, true);
+        const float sub_top = text_top + std::max(18.0F, size_h + 2.0F);
+        (void)DrawWrappedTextBox(canvas, sub_label, fonts_.ui, sub_color,
+                                 SkRect::MakeLTRB(preview_rect_.left() + 6.0F, sub_top,
+                                                  preview_rect_.right() - 6.0F,
+                                                  preview_rect_.bottom() - 4.0F),
+                                 TextAlign::Center, VerticalAlign::Top);
     }
 
     // Collapsible Advanced Drawer

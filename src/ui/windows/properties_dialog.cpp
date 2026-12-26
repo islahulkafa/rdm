@@ -106,6 +106,31 @@ bool PropertiesDialog::Open(HWND owner, bool dark_title_bar, DownloadId id, Done
         if (auto* input = Input(focus_); input != nullptr && input->mouse_selecting) {
             (void)HandleTextInputMouseMove(*input, FieldRect(focus_), fonts_.ui, x, false, true);
         }
+        bool over_input = false;
+        if (!dropdown_.open) {
+            for (const auto& def : kPropDefs) {
+                if (Input(def.id) != nullptr && Enabled(def.id) &&
+                    !(form_.Completed() && def.id == PropField::Connections) &&
+                    def.rect.contains(x, y)) {
+                    over_input = true;
+                    break;
+                }
+            }
+        }
+        host_.Window().SetCursorShape(over_input ? CursorShape::IBeam : CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_mouse_leave = [this] {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this] {
+        pressed_ = PropField::None;
+        if (auto* input = Input(focus_); input != nullptr) {
+            input->mouse_selecting = false;
+        }
         host_.RequestRedraw();
     };
     cb.on_mouse_button = [this](MouseButton btn, bool down, float x, float y, bool, bool shift) {
@@ -294,6 +319,7 @@ void PropertiesDialog::Save(bool resume_after) {
 }
 
 void PropertiesDialog::MouseDown(float x, float y, bool shift) {
+    keyboard_focus_ = false;
     pressed_ = PropField::None;
     if (dropdown_.open) {
         if (const auto index = dropdown_.HitTestItem(x, y)) {
@@ -399,6 +425,7 @@ void PropertiesDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
         return;
     }
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         CycleFocus(shift);
         return;
     }
@@ -449,6 +476,9 @@ void PropertiesDialog::DrawSingleField(SkCanvas* canvas, PropField id, SkRect re
                                         : std::string_view(kPriorities.at(form_.priority_index));
         DrawDropdownTrigger(canvas, rect, val, fonts_.ui, palette_, hover,
                             dropdown_.open && dropdown_field_ == id, enabled);
+        if (keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_);
+        }
         return;
     }
     if (id == PropField::ConnDown || id == PropField::ConnUp) {
@@ -459,6 +489,9 @@ void PropertiesDialog::DrawSingleField(SkCanvas* canvas, PropField id, SkRect re
                                              std::round(rect.centerY() - 6.0F), 12.0F, 12.0F);
         DrawIcon(canvas, id == PropField::ConnUp ? IconId::ChevronUp : IconId::ChevronDown, ibox,
                  enabled ? palette_.text_primary : palette_.text_muted, 1.6F);
+        if (keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_);
+        }
     }
 }
 
@@ -478,8 +511,9 @@ void PropertiesDialog::RenderOffscreen(SkCanvas* canvas, float width, float heig
     const float hx = 72.0F;
     const float hw = std::max(40.0F, width - hx - 16.0F);
     const std::string title = form_.saved.filename.empty() ? form_.saved.url : form_.saved.filename;
-    DrawTextBox(canvas, title, fonts_.ui, palette_.text_primary,
-                SkRect::MakeXYWH(hx, 18.0F, hw, 22.0F), TextAlign::Left, true);
+    const float title_h = DrawWrappedTextBox(canvas, title, fonts_.ui, palette_.text_primary,
+                                             SkRect::MakeXYWH(hx, 14.0F, hw, 36.0F),
+                                             TextAlign::Left, VerticalAlign::Top);
 
     std::string sub = std::string(StateName(form_.saved.state));
     if (form_.saved.total_size.has_value()) {
@@ -493,8 +527,10 @@ void PropertiesDialog::RenderOffscreen(SkCanvas* canvas, float width, float heig
     const ColorRgba sub_color = (form_.saved.state == TaskState::Failed)
                                     ? palette_.status_error
                                     : palette_.text_secondary;
-    DrawTextBox(canvas, sub, fonts_.ui, sub_color, SkRect::MakeXYWH(hx, 42.0F, hw, 18.0F),
-                TextAlign::Left, true);
+    const float sub_top = std::max(40.0F, 14.0F + title_h + 2.0F);
+    (void)DrawWrappedTextBox(canvas, sub, fonts_.ui, sub_color,
+                             SkRect::MakeXYWH(hx, sub_top, hw, std::max(0.0F, 70.0F - sub_top)),
+                             TextAlign::Left, VerticalAlign::Top);
 
     SkPaint sep;
     sep.setColor(ToSkColor(palette_.border_subtle));
@@ -510,9 +546,9 @@ void PropertiesDialog::RenderOffscreen(SkCanvas* canvas, float width, float heig
                 SkRect::MakeXYWH(16.0F, 336.0F, 88.0F, 20.0F), TextAlign::Left, false);
     const auto save_path = form_.saved.final_path.empty() ? form_.saved.save_dir
                                                           : form_.saved.final_path;
-    DrawTextBox(canvas, WideToUtf8(save_path.wstring()).value_or(""), fonts_.ui,
-                palette_.text_muted, SkRect::MakeXYWH(112.0F, 336.0F, 412.0F, 20.0F),
-                TextAlign::Left, true);
+    (void)DrawWrappedTextBox(canvas, WideToUtf8(save_path.wstring()).value_or(""), fonts_.ui,
+                             palette_.text_muted, SkRect::MakeXYWH(112.0F, 334.0F, 412.0F, 34.0F),
+                             TextAlign::Left, VerticalAlign::Top);
 
     const float err_max_x = (form_.CanResume() ? PropInfo(PropField::SaveResume).rect.left()
                                                : PropInfo(PropField::Save).rect.left()) -
@@ -531,6 +567,9 @@ void PropertiesDialog::RenderOffscreen(SkCanvas* canvas, float width, float heig
             (btn == PropField::SaveResume) || (btn == PropField::Save && !form_.CanResume());
         DrawToolbarButton(canvas, def.rect, def.label, fonts_.ui, palette_, hover && !down, down,
                           enabled, primary);
+        if (keyboard_focus_ && focus_ == btn) {
+            DrawFocusRing(canvas, def.rect, palette_);
+        }
     }
 
     if (invalid_ != PropField::None) {

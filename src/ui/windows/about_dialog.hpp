@@ -46,6 +46,7 @@ private:
     ThemePalette palette_;
     AboutDialogInfo info_;
     bool copied_{false};
+    bool keyboard_focus_{false};
     Control focus_{Control::Close};
     std::optional<Control> pressed_;
     SkRect folder_btn_{SkRect::MakeEmpty()};

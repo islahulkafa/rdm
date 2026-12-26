@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -302,6 +303,55 @@ inline void ResizeTableColumnOrdered(std::array<float, kTableColumnCount>& custo
     }
     const float max_w = std::max(min_w, available_width - 120.0F);
     custom_widths[col] = std::clamp(new_width, min_w, max_w);
+}
+
+enum class RowNavKey : std::uint8_t { Up = 0, Down = 1, PageUp = 2, PageDown = 3, Home = 4, End = 5 };
+
+[[nodiscard]] inline std::optional<std::size_t>
+ComputeNextRowIndex(std::optional<std::size_t> current, std::size_t row_count,
+                    std::size_t page_rows, RowNavKey key) noexcept {
+    if (row_count == 0U) {
+        return std::nullopt;
+    }
+    const std::size_t last = row_count - 1U;
+    if (!current.has_value()) {
+        return (key == RowNavKey::Up || key == RowNavKey::End) ? last : 0U;
+    }
+    const std::size_t cur = std::min(*current, last);
+    const std::size_t step = std::max<std::size_t>(1U, page_rows);
+    switch (key) {
+    case RowNavKey::Up:
+        return cur > 0U ? cur - 1U : 0U;
+    case RowNavKey::Down:
+        return std::min(last, cur + 1U);
+    case RowNavKey::PageUp:
+        return cur > step ? cur - step : 0U;
+    case RowNavKey::PageDown:
+        return (last - cur > step) ? (cur + step) : last;
+    case RowNavKey::Home:
+        return 0U;
+    case RowNavKey::End:
+        return last;
+    }
+    return cur;
+}
+
+[[nodiscard]] inline float ScrollOffsetForRow(std::size_t row_index, float row_height,
+                                              float current_scroll_y,
+                                              float viewport_height) noexcept {
+    if (row_height <= 0.0F || viewport_height <= 0.0F) {
+        return std::max(0.0F, current_scroll_y);
+    }
+    const float row_top = static_cast<float>(row_index) * row_height;
+    const float row_bottom = row_top + row_height;
+    const float scroll = std::max(0.0F, current_scroll_y);
+    if (row_top < scroll) {
+        return row_top;
+    }
+    if (row_bottom > scroll + viewport_height) {
+        return std::max(0.0F, row_bottom - viewport_height);
+    }
+    return scroll;
 }
 
 } // namespace rdm

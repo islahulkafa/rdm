@@ -120,4 +120,4 @@ Before reporting completion on any change:
 3. `cmake --build build-release` builds cleanly.
 4. Modified `.cpp` files under `src/` pass `clang-tidy -p build`.
 
-See [docs/architecture.md](docs/architecture.md), [docs/configuration.md](docs/configuration.md), [docs/cli-reference.md](docs/cli-reference.md), and [docs/resume-format.md](docs/resume-format.md) for subsystem details.
+See [docs/architecture.md](docs/architecture.md), [docs/design-language.md](docs/design-language.md), [docs/configuration.md](docs/configuration.md), [docs/cli-reference.md](docs/cli-reference.md), and [docs/resume-format.md](docs/resume-format.md) for subsystem details.

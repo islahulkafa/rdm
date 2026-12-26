@@ -373,13 +373,20 @@ void DownloadTask::SetMaxConnections(std::uint32_t max_conns) noexcept {
 }
 
 void DownloadTask::StartFreshOrResume() {
-    if (!config_.null_sink && !config_.resume_part_path.empty()) {
-        const auto ctl = CtlPathForPart(config_.resume_part_path);
+    std::filesystem::path resume_path;
+    {
+        std::scoped_lock lock(mutex_);
+        if (!config_.null_sink) {
+            resume_path = !config_.resume_part_path.empty() ? config_.resume_part_path : part_path_;
+        }
+    }
+    if (!resume_path.empty()) {
+        const auto ctl = CtlPathForPart(resume_path);
         auto loaded = LoadResumeFile(ctl);
         if (loaded.has_value() && loaded->has_total_size && loaded->total_size > 0) {
             auto self = shared_from_this();
             auto dw = DiskWriter::Create(
-                ctx_, pool_, config_.resume_part_path, false,
+                ctx_, pool_, resume_path, false,
                 [self](std::uint64_t off, std::uint64_t len) {
                     bool check = false;
                     {
@@ -404,8 +411,8 @@ void DownloadTask::StartFreshOrResume() {
             }
             {
                 std::scoped_lock lock(mutex_);
-                part_path_ = config_.resume_part_path;
-                final_path_ = config_.resume_part_path;
+                part_path_ = resume_path;
+                final_path_ = resume_path;
                 final_path_.replace_extension(L"");
                 filename_ = WideToUtf8(final_path_.filename().wstring()).value_or("download");
                 total_size_ = loaded->total_size;

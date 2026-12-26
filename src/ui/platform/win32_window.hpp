@@ -64,6 +64,7 @@ struct Win32Callbacks {
         on_mouse_button;
     std::function<void(MouseButton button, float x, float y)> on_mouse_double_click;
     std::function<void(float delta, float x, float y, bool ctrl)> on_mouse_wheel;
+    std::function<void()> on_mouse_leave;
     std::function<void()> on_capture_lost;
     std::function<void(std::uint32_t vk, bool down, bool ctrl, bool shift, bool alt)> on_key;
     std::function<void(std::uint32_t codepoint)> on_char;
@@ -159,15 +160,18 @@ private:
     float dpi_scale_{1.0F};
     CursorShape cursor_shape_{CursorShape::Arrow};
     bool minimized_{false};
+    bool restore_maximized_{false};
     bool is_main_window_{true};
     bool anim_timer_active_{false};
     bool tray_added_{false};
     bool tray_clipboard_checked_{true};
     bool com_initialized_{false};
     UINT taskbar_btn_created_msg_{0};
+    UINT taskbar_created_msg_{0};
     ComPtr<ITaskbarList3> taskbar_list_;
     TaskbarProgressSummary progress_{};
     bool watching_clipboard_{false};
+    bool tracking_mouse_leave_{false};
     IDropTarget* drop_target_{nullptr};
     mutable WindowPlacementState last_placement_{};
     mutable bool has_last_placement_{false};

@@ -92,6 +92,7 @@ ctest --test-dir build --output-on-failure
 
 - [Getting Started](docs/getting-started.md)
 - [Architecture](docs/architecture.md)
+- [Design Language](docs/design-language.md)
 - [Configuration](docs/configuration.md)
 - [CLI Reference](docs/cli-reference.md)
 - [Resume Control Format (`RDMC`)](docs/resume-format.md)

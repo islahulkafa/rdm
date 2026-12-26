@@ -60,12 +60,26 @@ bool DownloadCompleteDialog::Open(HWND owner, bool dark_title_bar, CompletedDown
             host_.RequestRedraw();
         }
     };
+    cb.on_mouse_leave = [this] {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this] {
+        pressed_.reset();
+        folder_input_.mouse_selecting = false;
+        url_input_.mouse_selecting = false;
+        host_.RequestRedraw();
+    };
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
         if (auto* input = InputFor(focus_); input != nullptr && input->mouse_selecting) {
             HandleTextInputMouseMove(*input, ControlRect(focus_), fonts_.ui, x, false, true);
         }
+        const bool over_input = folder_rect_.contains(x, y) || url_rect_.contains(x, y);
+        host_.Window().SetCursorShape(over_input ? CursorShape::IBeam : CursorShape::Arrow);
         host_.RequestRedraw();
     };
     cb.on_mouse_button = [this](MouseButton btn, bool down, float x, float y, bool, bool shift) {
@@ -211,6 +225,7 @@ void DownloadCompleteDialog::Activate(CompleteControl control) {
 }
 
 void DownloadCompleteDialog::MouseDown(float x, float y, bool shift) {
+    keyboard_focus_ = false;
     pressed_.reset();
     const auto hit = HitTest(x, y);
     if (!hit) {
@@ -247,6 +262,7 @@ void DownloadCompleteDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
     }
     const bool has_path = !info_.final_path.empty();
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         const auto next = shift ? PrevCompleteControl(focus_, has_path)
                                 : NextCompleteControl(focus_, has_path);
         Focus(next, InputFor(next) != nullptr);
@@ -297,14 +313,18 @@ void DownloadCompleteDialog::RenderOffscreen(SkCanvas* canvas, float width, floa
 
     const float text_x = 72.0F;
     const float text_w = std::max(40.0F, width - text_x - 16.0F);
-    DrawTextBox(canvas, info_.filename, fonts_.ui, palette_.text_primary,
-                SkRect::MakeXYWH(text_x, 18.0F, text_w, 22.0F), TextAlign::Left, true);
+    const float fn_h = DrawWrappedTextBox(canvas, info_.filename, fonts_.ui, palette_.text_primary,
+                                          SkRect::MakeXYWH(text_x, 14.0F, text_w, 36.0F),
+                                          TextAlign::Left, VerticalAlign::Top);
 
     const std::string summary =
         FormatCompleteSummary(info_.filename, info_.url, info_.total_size,
                               info_.added_at_epoch_sec, info_.completed_at_epoch_sec, palette_);
-    DrawTextBox(canvas, summary, fonts_.ui, palette_.text_secondary,
-                SkRect::MakeXYWH(text_x, 42.0F, text_w, 18.0F), TextAlign::Left, true);
+    const float sum_top = std::max(40.0F, 14.0F + fn_h + 2.0F);
+    (void)DrawWrappedTextBox(canvas, summary, fonts_.ui, palette_.text_secondary,
+                             SkRect::MakeXYWH(text_x, sum_top, text_w,
+                                              std::max(0.0F, 70.0F - sum_top)),
+                             TextAlign::Left, VerticalAlign::Top);
 
     SkPaint sep;
     sep.setColor(ToSkColor(palette_.border_subtle));
@@ -333,6 +353,9 @@ void DownloadCompleteDialog::RenderOffscreen(SkCanvas* canvas, float width, floa
         const bool down = pressed_.has_value() && *pressed_ == id && hovered;
         DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hovered && !down, down, enabled,
                           primary);
+        if (enabled && keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
+        }
     };
     draw_btn(CompleteControl::Open, open_btn_, "Open", has_path, true);
     draw_btn(CompleteControl::OpenWith, open_with_btn_, "Open With", has_path, false);

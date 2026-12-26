@@ -100,6 +100,29 @@ bool SchedulerDialog::Open(HWND owner, bool dark_title_bar) {
         if (auto* input = Input(focus_); input != nullptr && input->mouse_selecting) {
             (void)HandleTextInputMouseMove(*input, FieldRect(focus_), fonts_.ui, x, false, true);
         }
+        bool over_input = false;
+        if (!action_dd_.open) {
+            for (const SchedField f : {SchedField::Start, SchedField::Stop, SchedField::Command}) {
+                if (Enabled(f) && FieldRect(f).contains(x, y)) {
+                    over_input = true;
+                    break;
+                }
+            }
+        }
+        host_.Window().SetCursorShape(over_input ? CursorShape::IBeam : CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_mouse_leave = [this] {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this] {
+        pressed_ = SchedField::None;
+        if (auto* input = Input(focus_); input != nullptr) {
+            input->mouse_selecting = false;
+        }
         host_.RequestRedraw();
     };
     cb.on_mouse_button = [this](MouseButton btn, bool down, float x, float y, bool, bool shift) {
@@ -280,6 +303,7 @@ void SchedulerDialog::Save(bool close_after) {
 }
 
 void SchedulerDialog::MouseDown(float x, float y, bool shift) {
+    keyboard_focus_ = false;
     pressed_ = SchedField::None;
     if (action_dd_.open) {
         if (const auto index = action_dd_.HitTestItem(x, y)) {
@@ -382,6 +406,7 @@ void SchedulerDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
         return;
     }
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         CycleFocus(shift);
         return;
     }
@@ -413,6 +438,9 @@ void SchedulerDialog::DrawSingleField(SkCanvas* canvas, SchedField id, SkRect re
     const bool hover = enabled && rect.contains(mouse_x_, mouse_y_);
     if (id == SchedField::Enable) {
         DrawCheckbox(canvas, rect, form_.enabled, label, fonts_.ui, palette_);
+        if (keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_, 1.5F, 2.0F);
+        }
         return;
     }
     if (const int day = DayIndexFor(id); day >= 0) {
@@ -420,6 +448,9 @@ void SchedulerDialog::DrawSingleField(SkCanvas* canvas, SchedField id, SkRect re
             (form_.days_mask & static_cast<std::uint8_t>(1U << static_cast<unsigned>(day))) != 0U;
         DrawToolbarButton(canvas, rect, label, fonts_.caption, palette_, hover, false, enabled,
                           on && enabled);
+        if (keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_);
+        }
         return;
     }
     if (auto* input = Input(id); input != nullptr) {
@@ -430,12 +461,18 @@ void SchedulerDialog::DrawSingleField(SkCanvas* canvas, SchedField id, SkRect re
     if (id == SchedField::Action) {
         DrawDropdownTrigger(canvas, rect, kActionLabels.at(form_.action_index), fonts_.ui, palette_,
                             hover, action_dd_.open, enabled);
+        if (keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_);
+        }
         return;
     }
     const bool down = pressed_ == id && hover;
     const bool primary = (id == SchedField::Save);
     DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !down, down, enabled,
                       primary);
+    if (keyboard_focus_ && focus_ == id) {
+        DrawFocusRing(canvas, rect, palette_);
+    }
 }
 
 void SchedulerDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
@@ -457,8 +494,9 @@ void SchedulerDialog::RenderOffscreen(SkCanvas* canvas, float width, float heigh
                 SkRect::MakeXYWH(16.0F, 164.0F, 62.0F, 26.0F), TextAlign::Left, false);
 
     if (const std::string summary = form_.WindowSummary(); !summary.empty()) {
-        DrawTextBox(canvas, summary, fonts_.caption, palette_.text_muted,
-                    SkRect::MakeXYWH(300.0F, 52.0F, 184.0F, 26.0F), TextAlign::Left, true);
+        (void)DrawWrappedTextBox(canvas, summary, fonts_.caption, palette_.text_muted,
+                                 SkRect::MakeXYWH(300.0F, 48.0F, 184.0F, 34.0F), TextAlign::Left,
+                                 VerticalAlign::Center);
     }
 
     SkPaint sep;

@@ -1,5 +1,7 @@
 #include "os/file_io.hpp"
 
+#include <winioctl.h>
+
 #include <limits>
 
 #include "engine/file_naming.hpp"
@@ -59,16 +61,38 @@ Result<void> OverlappedFile::Preallocate(std::uint64_t size) {
         return MakeError(ErrorCode::InvalidArgument, "File handle is closed");
     }
 
-    FILE_ALLOCATION_INFO alloc{};
-    alloc.AllocationSize.QuadPart = static_cast<LONGLONG>(size);
-    if (!SetFileInformationByHandle(h, FileAllocationInfo, &alloc, sizeof(alloc))) {
-        const DWORD err = GetLastError();
-        if (err == ERROR_DISK_FULL) {
-            return MakeError(ErrorCode::DiskFull, "Insufficient disk space to allocate file",
+    // Mark the .part file sparse on NTFS so concurrent random-offset writes
+    // do not trigger synchronous zero-filling from ValidDataLength up to the
+    // highest written offset.
+    bool is_sparse = false;
+    {
+        HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (evt != nullptr) {
+            OVERLAPPED ov{};
+            ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<ULONG_PTR>(evt) | 1ULL);
+            DWORD returned = 0;
+            BOOL ok = DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(h, &ov, &returned, TRUE);
+            }
+            is_sparse = (ok != FALSE);
+            CloseHandle(evt);
+        }
+    }
+
+    if (!is_sparse) {
+        FILE_ALLOCATION_INFO alloc{};
+        alloc.AllocationSize.QuadPart = static_cast<LONGLONG>(size);
+        if (!SetFileInformationByHandle(h, FileAllocationInfo, &alloc, sizeof(alloc))) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_DISK_FULL) {
+                return MakeError(ErrorCode::DiskFull, "Insufficient disk space to allocate file",
+                                 static_cast<int>(err));
+            }
+            return MakeError(ErrorCode::IoError,
+                             "SetFileInformationByHandle(FileAllocationInfo) failed",
                              static_cast<int>(err));
         }
-        return MakeError(ErrorCode::IoError, "SetFileInformationByHandle(FileAllocationInfo) failed",
-                         static_cast<int>(err));
     }
 
     FILE_END_OF_FILE_INFO eof{};

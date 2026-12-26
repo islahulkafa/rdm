@@ -395,8 +395,13 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
     wc.lpszClassName = kWindowClassName;
     RegisterClassExW(&wc);
 
-    if (is_main_window_ && taskbar_btn_created_msg_ == 0U) {
-        taskbar_btn_created_msg_ = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    if (is_main_window_) {
+        if (taskbar_btn_created_msg_ == 0U) {
+            taskbar_btn_created_msg_ = RegisterWindowMessageW(L"TaskbarButtonCreated");
+        }
+        if (taskbar_created_msg_ == 0U) {
+            taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+        }
     }
 
     UINT sys_dpi = GetDpiForSystem();
@@ -473,9 +478,12 @@ bool Win32Window::Create(const std::wstring& title, int width, int height, Win32
     }
     SetDarkTitleBar(options.dark_title_bar);
 
-    if (!options.start_hidden || !tray_added_) {
+    if (!options.start_hidden) {
         ShowWindow(hwnd_, SW_SHOW);
         UpdateWindow(hwnd_);
+        minimized_ = false;
+    } else {
+        minimized_ = true;
     }
     return true;
 }
@@ -500,6 +508,7 @@ void Win32Window::Destroy() noexcept {
         OleUninitialize();
         com_initialized_ = false;
     }
+    tracking_mouse_leave_ = false;
 }
 
 int Win32Window::RunMessageLoop() {
@@ -627,7 +636,7 @@ WindowPlacementState Win32Window::GetPlacementState() const noexcept {
     out.y = wp.rcNormalPosition.top;
     out.width = std::max(640L, wp.rcNormalPosition.right - wp.rcNormalPosition.left);
     out.height = std::max(420L, wp.rcNormalPosition.bottom - wp.rcNormalPosition.top);
-    out.maximized = (wp.showCmd == SW_SHOWMAXIMIZED) ||
+    out.maximized = restore_maximized_ || (wp.showCmd == SW_SHOWMAXIMIZED) ||
                     (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
     last_placement_ = out;
     has_last_placement_ = true;
@@ -654,7 +663,8 @@ void Win32Window::RestorePlacementState(const WindowPlacementState& state) noexc
     }
     SetWindowPos(hwnd_, nullptr, target.left, target.top, target.right - target.left,
                  target.bottom - target.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    if (state.maximized) {
+    restore_maximized_ = state.maximized && minimized_;
+    if (state.maximized && !minimized_) {
         ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
     }
 }
@@ -670,7 +680,9 @@ void Win32Window::ShowAndRestore() noexcept {
     if (hwnd_ == nullptr) {
         return;
     }
-    ShowWindow(hwnd_, SW_SHOW);
+    const bool restore_max = restore_maximized_;
+    restore_maximized_ = false;
+    ShowWindow(hwnd_, restore_max ? SW_SHOWMAXIMIZED : SW_SHOW);
     if (IsIconic(hwnd_)) {
         ShowWindow(hwnd_, SW_RESTORE);
     }
@@ -979,8 +991,24 @@ LRESULT Win32Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         break;
     }
     case WM_MOUSEMOVE: {
+        if (!tracking_mouse_leave_) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            if (TrackMouseEvent(&tme) != FALSE) {
+                tracking_mouse_leave_ = true;
+            }
+        }
         if (callbacks_.on_mouse_move) {
             callbacks_.on_mouse_move(ExtractX(lparam), ExtractY(lparam));
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE: {
+        tracking_mouse_leave_ = false;
+        if (callbacks_.on_mouse_leave) {
+            callbacks_.on_mouse_leave();
         }
         return 0;
     }
@@ -1119,7 +1147,15 @@ LRESULT Win32Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
         return 0;
     }
     default:
+        if (is_main_window_ && taskbar_created_msg_ != 0U && msg == taskbar_created_msg_) {
+            tray_added_ = false;
+            AddTrayIcon();
+            return 0;
+        }
         if (is_main_window_ && taskbar_btn_created_msg_ != 0U && msg == taskbar_btn_created_msg_) {
+            if (!tray_added_) {
+                AddTrayIcon();
+            }
             if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
                                            IID_ITaskbarList3, taskbar_list_.PutVoid()))) {
                 if (SUCCEEDED(taskbar_list_->HrInit())) {

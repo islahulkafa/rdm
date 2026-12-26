@@ -112,6 +112,26 @@ bool BatchDialog::Open(HWND owner, bool dark_title_bar, std::string initial_text
         } else if (auto* input = Input(focus_); input != nullptr && input->mouse_selecting) {
             (void)HandleTextInputMouseMove(*input, FieldRect(focus_), fonts_.ui, x, false, true);
         }
+        bool over_input = false;
+        if (!dropdown_.open) {
+            over_input = FieldRect(BatchField::Pattern).contains(x, y) ||
+                         FieldRect(BatchField::SaveDir).contains(x, y);
+        }
+        host_.Window().SetCursorShape(over_input ? CursorShape::IBeam : CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_mouse_leave = [this] {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this] {
+        pressed_ = BatchField::None;
+        scroll_.EndScrollbarDrag();
+        if (auto* input = Input(focus_); input != nullptr) {
+            input->mouse_selecting = false;
+        }
         host_.RequestRedraw();
     };
     cb.on_mouse_wheel = [this](float delta, float x, float y, bool) {
@@ -309,6 +329,7 @@ void BatchDialog::Submit(bool start_immediately) {
 }
 
 void BatchDialog::MouseDown(float x, float y, bool shift) {
+    keyboard_focus_ = false;
     pressed_ = BatchField::None;
     if (dropdown_.open) {
         if (const auto index = dropdown_.HitTestItem(x, y)) {
@@ -423,6 +444,7 @@ void BatchDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
         return;
     }
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         CycleFocus(shift);
         return;
     }
@@ -451,8 +473,10 @@ void BatchDialog::DrawList(SkCanvas* canvas) const {
     const SkRect list = FieldRect(BatchField::List);
     DrawInsetListFrame(canvas, list, palette_);
     if (form_.items.empty()) {
-        DrawTextBox(canvas, "Enter a wildcard pattern, paste URLs, or import a .txt/.ef2 file.",
-                    fonts_.ui, palette_.text_muted, list, TextAlign::Center, true);
+        (void)DrawWrappedTextBox(
+            canvas, "Enter a wildcard pattern, paste URLs, or import a .txt/.ef2 file.",
+            fonts_.ui, palette_.text_muted, list.makeInset(12.0F, 8.0F), TextAlign::Center,
+            VerticalAlign::Center);
         return;
     }
     const SkRect inner = list.makeInset(1.0F, 1.0F);
@@ -497,10 +521,14 @@ void BatchDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
     if (form_.truncated) {
         stats += ", capped at 1000";
     }
-    DrawTextBox(canvas, stats, fonts_.caption, palette_.text_muted,
-                SkRect::MakeXYWH(256.0F, 50.0F, 308.0F, 26.0F), TextAlign::Right, true);
+    (void)DrawWrappedTextBox(canvas, stats, fonts_.caption, palette_.text_muted,
+                             SkRect::MakeXYWH(256.0F, 48.0F, 308.0F, 30.0F), TextAlign::Right,
+                             VerticalAlign::Center);
 
     DrawList(canvas);
+    if (keyboard_focus_ && focus_ == BatchField::List) {
+        DrawFocusRing(canvas, FieldRect(BatchField::List), palette_, 1.5F, 2.0F);
+    }
 
     for (const auto& def : kBatchDefs) {
         if (def.id == BatchField::List || def.id == BatchField::Later ||
@@ -515,10 +543,16 @@ void BatchDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         } else if (def.id == BatchField::Category) {
             DrawDropdownTrigger(canvas, def.rect, form_.category_options.at(form_.category_index),
                                 fonts_.ui, palette_, hover, dropdown_.open, enabled);
+            if (keyboard_focus_ && focus_ == def.id) {
+                DrawFocusRing(canvas, def.rect, palette_);
+            }
         } else {
             const bool down = pressed_ == def.id && hover;
             DrawToolbarButton(canvas, def.rect, def.label, fonts_.ui, palette_, hover && !down,
                               down, enabled, false);
+            if (keyboard_focus_ && focus_ == def.id) {
+                DrawFocusRing(canvas, def.rect, palette_);
+            }
         }
     }
 
@@ -531,6 +565,9 @@ void BatchDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         const bool down = pressed_ == btn && hover;
         DrawToolbarButton(canvas, def.rect, def.label, fonts_.ui, palette_, hover && !down, down,
                           enabled, btn == BatchField::StartAll);
+        if (keyboard_focus_ && focus_ == btn) {
+            DrawFocusRing(canvas, def.rect, palette_);
+        }
     }
     DrawDropdownPopup(canvas, dropdown_, mouse_x_, mouse_y_, fonts_.ui, palette_);
 }

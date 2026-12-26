@@ -42,7 +42,7 @@ TEST(ProgressLayoutTest, ConfirmsOnlyWhenCancellationRisksProgress) {
     EXPECT_FALSE(rdm::ConfirmProgressCancel(item));
 }
 
-TEST(ProgressLayoutTest, ExpansionPreservesActionsAndExcludesHiddenLimits) {
+TEST(ProgressLayoutTest, ExpansionPreservesActions) {
     using enum rdm::ProgressControl;
     const rdm::ProgressLayout compact{};
     const rdm::ProgressLayout expanded{.expanded = true};
@@ -52,13 +52,6 @@ TEST(ProgressLayoutTest, ExpansionPreservesActionsAndExcludesHiddenLimits) {
         EXPECT_EQ(button.y, expanded.Bounds(action).y);
         EXPECT_EQ(compact.HitTest(button.x + 1, button.y + 1), action);
         EXPECT_LE(button.y + button.h, compact.Height());
-    }
-    for (const auto action : {Decrease, Increase, Limit}) {
-        const auto button = expanded.Bounds(action);
-        EXPECT_GT(button.y, compact.Height());
-        EXPECT_LE(button.y + button.h, expanded.Height());
-        EXPECT_EQ(compact.HitTest(button.x + 1, button.y + 1), None);
-        EXPECT_EQ(expanded.HitTest(button.x + 1, button.y + 1), action);
     }
 }
 
@@ -73,18 +66,13 @@ TEST(ProgressLayoutTest, CanConfirmCancelWhileVerifyingWithoutEnablingPause) {
     EXPECT_EQ(layout.Next(rdm::ProgressControl::Cancel, item, true), rdm::ProgressControl::Toggle);
 }
 
-TEST(ProgressLayoutTest, KeyboardSkipsHiddenAndUnavailableActions) {
+TEST(ProgressLayoutTest, KeyboardSkipsUnavailableActions) {
     using enum rdm::ProgressControl;
     rdm::DownloadItemSnapshot item;
     item.state = rdm::TaskState::Downloading;
-    item.max_connections = 1;
     rdm::ProgressLayout layout;
     EXPECT_EQ(layout.Next(Hide, item, false), Details);
     EXPECT_EQ(layout.Next(Details, item, true), Hide);
-    layout.expanded = true;
-    EXPECT_EQ(layout.Next(Hide, item, false), Increase);
-    item.max_connections = 32;
-    EXPECT_EQ(layout.Next(Decrease, item, false), Limit);
     item.state = rdm::TaskState::Completed;
     EXPECT_EQ(layout.Next(Details, item, false), Hide);
     item.state = rdm::TaskState::Failed;
@@ -476,4 +464,42 @@ TEST(UiWidgetStateTest, HandlesTextEditingUndoAndTaskbarSummary) {
     EXPECT_EQ(tb.mode, rdm::TaskbarProgressMode::Normal);
     EXPECT_EQ(tb.completed, 50U);
     EXPECT_EQ(tb.total, 100U);
+}
+
+TEST(TableKeyboardNavTest, ComputesNextRowAndClampsBounds) {
+    using rdm::ComputeNextRowIndex;
+    using rdm::RowNavKey;
+
+    EXPECT_FALSE(ComputeNextRowIndex(std::nullopt, 0U, 5U, RowNavKey::Down).has_value());
+    EXPECT_FALSE(ComputeNextRowIndex(0U, 0U, 5U, RowNavKey::End).has_value());
+
+    EXPECT_EQ(ComputeNextRowIndex(std::nullopt, 10U, 4U, RowNavKey::Down), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(std::nullopt, 10U, 4U, RowNavKey::Home), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(std::nullopt, 10U, 4U, RowNavKey::PageDown), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(std::nullopt, 10U, 4U, RowNavKey::PageUp), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(std::nullopt, 10U, 4U, RowNavKey::Up), 9U);
+    EXPECT_EQ(ComputeNextRowIndex(std::nullopt, 10U, 4U, RowNavKey::End), 9U);
+
+    EXPECT_EQ(ComputeNextRowIndex(0U, 10U, 4U, RowNavKey::Up), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(9U, 10U, 4U, RowNavKey::Down), 9U);
+    EXPECT_EQ(ComputeNextRowIndex(3U, 10U, 4U, RowNavKey::Up), 2U);
+    EXPECT_EQ(ComputeNextRowIndex(3U, 10U, 4U, RowNavKey::Down), 4U);
+    EXPECT_EQ(ComputeNextRowIndex(2U, 10U, 4U, RowNavKey::PageDown), 6U);
+    EXPECT_EQ(ComputeNextRowIndex(8U, 10U, 4U, RowNavKey::PageDown), 9U);
+    EXPECT_EQ(ComputeNextRowIndex(6U, 10U, 4U, RowNavKey::PageUp), 2U);
+    EXPECT_EQ(ComputeNextRowIndex(2U, 10U, 4U, RowNavKey::PageUp), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(5U, 10U, 0U, RowNavKey::PageDown), 6U);
+    EXPECT_EQ(ComputeNextRowIndex(5U, 10U, 4U, RowNavKey::Home), 0U);
+    EXPECT_EQ(ComputeNextRowIndex(5U, 10U, 4U, RowNavKey::End), 9U);
+}
+
+TEST(TableKeyboardNavTest, ScrollsMinimalAmountToRevealRow) {
+    using rdm::ScrollOffsetForRow;
+
+    // Row height 24, viewport 100
+    EXPECT_FLOAT_EQ(ScrollOffsetForRow(2U, 24.0F, 0.0F, 100.0F), 0.0F);
+    EXPECT_FLOAT_EQ(ScrollOffsetForRow(0U, 24.0F, 72.0F, 100.0F), 0.0F);
+    EXPECT_FLOAT_EQ(ScrollOffsetForRow(5U, 24.0F, 0.0F, 100.0F), 44.0F);
+    EXPECT_FLOAT_EQ(ScrollOffsetForRow(1U, 24.0F, 48.0F, 100.0F), 24.0F);
+    EXPECT_FLOAT_EQ(ScrollOffsetForRow(3U, 24.0F, 40.0F, 100.0F), 40.0F);
 }

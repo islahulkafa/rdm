@@ -41,10 +41,13 @@ public:
     [[nodiscard]] std::size_t BlockSize() const noexcept { return pool_.BlockSize(); }
 
 private:
-    DiskWriter(BufferPool& pool, std::shared_ptr<OverlappedFile> file, bool null_sink,
-               DurableCallback on_durable, ErrorCallback on_error,
+    DiskWriter(IoContext& ctx, BufferPool& pool, std::shared_ptr<OverlappedFile> file,
+               bool null_sink, DurableCallback on_durable, ErrorCallback on_error,
                std::size_t max_outstanding_bytes);
 
+    void DispatchDrainWaiters(std::vector<std::function<void()>> waiters);
+
+    IoContext& ctx_;
     BufferPool& pool_;
     std::shared_ptr<OverlappedFile> file_;
     bool null_sink_{false};

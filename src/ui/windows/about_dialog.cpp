@@ -17,9 +17,10 @@ namespace rdm {
 bool AboutDialog::Open(HWND owner, bool dark_title_bar, AboutDialogInfo info) {
     info_ = std::move(info);
     copied_ = false;
+    keyboard_focus_ = false;
     focus_ = Control::Close;
     pressed_.reset();
-    Layout(480.0F, 364.0F);
+    Layout(480.0F, 396.0F);
 
     if (IsOpen()) {
         host_.SetClearColor(palette_.bg_surface);
@@ -31,6 +32,15 @@ bool AboutDialog::Open(HWND owner, bool dark_title_bar, AboutDialogInfo info) {
 
     host_.SetClearColor(palette_.bg_surface);
     Win32Callbacks cb;
+    cb.on_mouse_leave = [this]() {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this]() {
+        pressed_.reset();
+        host_.RequestRedraw();
+    };
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
@@ -67,7 +77,7 @@ bool AboutDialog::Open(HWND owner, bool dark_title_bar, AboutDialogInfo info) {
     opts.dark_title_bar = dark_title_bar;
     opts.owner = owner;
 
-    return host_.Create(L"About Rapid Download Manager", 480, 364, std::move(cb), std::move(rcb),
+    return host_.Create(L"About Rapid Download Manager", 480, 396, std::move(cb), std::move(rcb),
                         opts);
 }
 
@@ -137,6 +147,7 @@ void AboutDialog::Activate(Control control) {
 void AboutDialog::MouseDown(float x, float y) {
     pressed_.reset();
     if (const auto hit = HitTest(x, y)) {
+        keyboard_focus_ = false;
         focus_ = *hit;
         pressed_ = *hit;
     }
@@ -156,6 +167,7 @@ void AboutDialog::Key(std::uint32_t key, bool shift) {
         return;
     }
     if (key == VK_TAB || key == VK_LEFT || key == VK_RIGHT) {
+        keyboard_focus_ = true;
         const bool back = shift || (key == VK_LEFT);
         constexpr std::array kOrder{
             Control::OpenFolder,
@@ -199,11 +211,12 @@ void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
     DrawTextBox(canvas, ver, fonts_.ui, palette_.text_secondary,
                 SkRect::MakeXYWH(64.0F, 38.0F, width - 80.0F, 18.0F), TextAlign::Left, true);
 
-    DrawTextBox(canvas,
-                "Windows HTTP/HTTPS segmented download manager built with C++23, IOCP, "
-                "Schannel TLS, and Skia D3D12.",
-                fonts_.caption, palette_.text_muted,
-                SkRect::MakeXYWH(16.0F, 68.0F, width - 32.0F, 32.0F), TextAlign::Left, true);
+    (void)DrawWrappedTextBox(canvas,
+                             "Windows HTTP/HTTPS segmented download manager built with C++23, "
+                             "IOCP, Schannel TLS, and Skia D3D12.",
+                             fonts_.caption, palette_.text_muted,
+                             SkRect::MakeXYWH(16.0F, 68.0F, width - 32.0F, 34.0F),
+                             TextAlign::Left, VerticalAlign::Top);
 
     SkPaint sep;
     sep.setColor(ToSkColor(palette_.border_subtle));
@@ -217,10 +230,12 @@ void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         const char* key;
         const char* desc;
     };
-    static constexpr std::array<Shortcut, 6> kShortcuts{{
+    static constexpr std::array<Shortcut, 8> kShortcuts{{
         {.key = "Ctrl+N", .desc = "Add new URL"},
-        {.key = "Alt+Enter", .desc = "Download properties"},
+        {.key = "Enter", .desc = "Open / progress"},
         {.key = "Ctrl+B", .desc = "Batch download"},
+        {.key = "Alt+Enter", .desc = "Download properties"},
+        {.key = "Ctrl+A", .desc = "Select all"},
         {.key = "Space", .desc = "Pause or resume"},
         {.key = "Ctrl+F", .desc = "Find / filter"},
         {.key = "Del", .desc = "Remove selected"},
@@ -236,14 +251,15 @@ void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
                     SkRect::MakeXYWH(col_x + 84.0F, row_y, 136.0F, 22.0F), TextAlign::Left, true);
     }
 
-    canvas->drawLine(16.0F, 256.5F, width - 16.0F, 256.5F, sep);
+    canvas->drawLine(16.0F, 288.5F, width - 16.0F, 288.5F, sep);
     DrawTextBox(canvas, "Data folder", fonts_.ui, palette_.text_secondary,
-                SkRect::MakeXYWH(16.0F, 268.0F, 76.0F, 20.0F), TextAlign::Left, false);
+                SkRect::MakeXYWH(16.0F, 300.0F, 76.0F, 20.0F), TextAlign::Left, false);
     const std::string dir_utf8 = info_.state_dir.empty()
                                      ? "(Default)"
                                      : WideToUtf8(info_.state_dir.wstring()).value_or("");
-    DrawTextBox(canvas, dir_utf8, fonts_.mono, palette_.text_muted,
-                SkRect::MakeXYWH(96.0F, 268.0F, width - 112.0F, 20.0F), TextAlign::Left, true);
+    (void)DrawWrappedTextBox(canvas, dir_utf8, fonts_.mono, palette_.text_muted,
+                             SkRect::MakeXYWH(96.0F, 300.0F, width - 112.0F, 36.0F),
+                             TextAlign::Left, VerticalAlign::Top);
 
     DrawClassicDialogFooter(canvas, width, height, palette_, "", nullptr);
     const auto draw_btn = [&](Control id, SkRect rect, std::string_view label, bool enabled,
@@ -252,11 +268,8 @@ void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         const bool down = pressed_.has_value() && *pressed_ == id && hover;
         DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !down, down, enabled,
                           primary);
-        if (enabled && focus_ == id) {
-            SkPaint focus;
-            focus.setColor(ToSkColor(palette_.border_strong));
-            focus.setStyle(SkPaint::kStroke_Style);
-            canvas->drawRect(rect.makeInset(2.5F, 2.5F), focus);
+        if (enabled && keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
         }
     };
     draw_btn(Control::OpenFolder, folder_btn_, "Open Data", !info_.state_dir.empty(), false);

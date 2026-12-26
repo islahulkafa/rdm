@@ -75,6 +75,7 @@ private:
     std::string error_text_;
 
     bool cursor_visible_{true};
+    bool keyboard_focus_{false};
     float mouse_x_{-1.0F};
     float mouse_y_{-1.0F};
     AnimatedFloat tab_ind_x_{0.0F, 0.0F, AnimTiming::kGlideLambda, 0.25F};

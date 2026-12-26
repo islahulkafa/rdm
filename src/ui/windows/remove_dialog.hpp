@@ -30,7 +30,8 @@ public:
     void RenderOffscreen(SkCanvas* canvas, float width, float height);
 
 private:
-    void Layout(float width, float height) noexcept;
+    [[nodiscard]] int ComputeHeight(float width) const;
+    void Layout(float width, float height);
     void Confirm();
     void Activate(RemoveControl control);
     void MouseDown(float x, float y);
@@ -45,6 +46,7 @@ private:
     RemoveRequestInfo info_;
     ConfirmCallback on_confirm_;
     bool delete_files_{false};
+    bool keyboard_focus_{false};
     RemoveControl focus_{RemoveControl::Remove};
     std::optional<RemoveControl> pressed_;
     SkRect check_rect_{SkRect::MakeEmpty()};

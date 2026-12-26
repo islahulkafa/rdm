@@ -6,10 +6,11 @@
 
 namespace rdm {
 
-DiskWriter::DiskWriter(BufferPool& pool, std::shared_ptr<OverlappedFile> file, bool null_sink,
-                       DurableCallback on_durable, ErrorCallback on_error,
+DiskWriter::DiskWriter(IoContext& ctx, BufferPool& pool, std::shared_ptr<OverlappedFile> file,
+                       bool null_sink, DurableCallback on_durable, ErrorCallback on_error,
                        std::size_t max_outstanding_bytes)
-    : pool_(pool),
+    : ctx_(ctx),
+      pool_(pool),
       file_(std::move(file)),
       null_sink_(null_sink),
       on_durable_(std::move(on_durable)),
@@ -28,7 +29,7 @@ Result<std::shared_ptr<DiskWriter>> DiskWriter::Create(
         file = std::move(*f);
     }
     return std::shared_ptr<DiskWriter>(new DiskWriter(
-        pool, std::move(file), null_sink, std::move(on_durable), std::move(on_error),
+        ctx, pool, std::move(file), null_sink, std::move(on_durable), std::move(on_error),
         max_outstanding_bytes));
 }
 
@@ -101,11 +102,7 @@ bool DiskWriter::Submit(std::uint64_t offset, std::span<const std::byte> data) {
                 } else if (self->on_durable_) {
                     self->on_durable_(write_off, chunk);
                 }
-                for (auto& w : waiters) {
-                    if (w) {
-                        w();
-                    }
-                }
+                self->DispatchDrainWaiters(std::move(waiters));
             });
 
         if (!start.pending) {
@@ -130,42 +127,53 @@ bool DiskWriter::Submit(std::uint64_t offset, std::span<const std::byte> data) {
             } else if (on_durable_) {
                 on_durable_(write_off, chunk);
             }
-            for (auto& w : waiters) {
-                if (w) {
-                    w();
-                }
-            }
+            DispatchDrainWaiters(std::move(waiters));
         }
         pos += chunk;
     }
     return true;
 }
 
+void DiskWriter::DispatchDrainWaiters(std::vector<std::function<void()>> waiters) {
+    if (waiters.empty()) {
+        return;
+    }
+    struct DrainBatch {
+        IoOp op{};
+        std::vector<std::function<void()>> callbacks;
+    };
+    auto batch = std::make_shared<DrainBatch>();
+    batch->callbacks = std::move(waiters);
+    batch->op.ResetOverlapped();
+    batch->op.user_data = batch.get();
+    batch->op.owner_ref = batch;
+    batch->op.complete = [](IoOp* op, DWORD, DWORD) {
+        auto* b = static_cast<DrainBatch*>(op->user_data);
+        for (auto& cb : b->callbacks) {
+            if (cb) {
+                cb();
+            }
+        }
+    };
+    ctx_.Post(&batch->op);
+}
+
 void DiskWriter::NotifyOnDrain(std::function<void()> cb) {
-    bool ready = false;
+    if (!cb) {
+        return;
+    }
+    std::vector<std::function<void()>> immediate;
     {
         std::scoped_lock lock(mutex_);
-        if (outstanding_bytes_ < max_outstanding_bytes_) {
-            ready = true;
-        } else if (cb) {
+        if (pending_writes_ == 0) {
+            // Never run drain callbacks inline: callers re-enter FlushWorkerStaging().
+            immediate.push_back(std::move(cb));
+        } else {
             drain_waiters_.push_back(std::move(cb));
         }
     }
-    if (ready && cb) {
-        cb();
-    } else if (!ready) {
-        pool_.NotifyWhenAvailable([self = shared_from_this()]() {
-            std::vector<std::function<void()>> waiters;
-            {
-                std::scoped_lock lock(self->mutex_);
-                waiters.swap(self->drain_waiters_);
-            }
-            for (auto& w : waiters) {
-                if (w) {
-                    w();
-                }
-            }
-        });
+    if (!immediate.empty()) {
+        DispatchDrainWaiters(std::move(immediate));
     }
 }
 

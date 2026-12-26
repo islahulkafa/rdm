@@ -710,8 +710,8 @@ int App::RunSelfTest() {
     ok &= render_check(1160, 680, render_main, true);
     mw.SetCrashNotice(std::nullopt);
     ok &= render_check(1160, 680, render_main, false);
-    ok &= render_check(520, 232, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
-    ok &= render_check(560, 216, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(520, 252, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
+    ok &= render_check(560, 226, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(540, 416, [&](SkCanvas* c, float w, float h) { properties_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(580, 440, [&](SkCanvas* c, float w, float h) { batch_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(580, 372, [&](SkCanvas* c, float w, float h) { settings_dlg_->RenderOffscreen(c, w, h); });
@@ -756,7 +756,7 @@ int App::RunSelfTest() {
                                                .on_open_crashes = [] {},
                                            });
         Win32Window::PumpPendingMessages();
-        ok &= render_check(480, 364, [this](SkCanvas* c, float w, float h) {
+        ok &= render_check(480, 396, [this](SkCanvas* c, float w, float h) {
             about_dlg_->RenderOffscreen(c, w, h);
         });
         about_dlg_->Close();

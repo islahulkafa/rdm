@@ -149,6 +149,31 @@ bool SettingsDialog::Open(HWND owner, bool dark_title_bar, bool portable, SavedC
         } else if (auto* input = Input(focus_); input && input->mouse_selecting) {
             PointerText(x, y, false, false);
         }
+        bool over_input = false;
+        if (!dropdown_.open) {
+            for (const auto& entry : kFields) {
+                if (Visible(entry, active_tab_) && Enabled(entry.id) &&
+                    Input(entry.id) != nullptr && InputRect(entry.id).contains(x, y)) {
+                    over_input = true;
+                    break;
+                }
+            }
+        }
+        host_.Window().SetCursorShape(over_input ? CursorShape::IBeam : CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_mouse_leave = [this] {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.Window().SetCursorShape(CursorShape::Arrow);
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this] {
+        pressed_ = None;
+        scroll_.EndScrollbarDrag();
+        if (auto* input = Input(focus_)) {
+            input->mouse_selecting = false;
+        }
         host_.RequestRedraw();
     };
     cb.on_mouse_wheel = [this](float delta, float x, float y, bool) {
@@ -322,6 +347,7 @@ void SettingsDialog::PointerText(float x, float y, bool down, bool shift) {
 }
 
 void SettingsDialog::MouseDown(float x, float y, bool shift) {
+    keyboard_focus_ = false;
     pressed_ = None;
     if (dropdown_.open) {
         if (const auto index = dropdown_.HitTestItem(x, y)) {
@@ -409,6 +435,7 @@ void SettingsDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
         return;
     }
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         dropdown_.Close();
         if (ctrl) {
             Focus(Tabs);
@@ -424,10 +451,12 @@ void SettingsDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
         return;
     }
     if (key == VK_UP || key == VK_DOWN) {
+        keyboard_focus_ = true;
         Arrow(Spinner(focus_) ? key == VK_UP : key == VK_DOWN);
         return;
     }
     if (focus_ == Tabs && (key == VK_LEFT || key == VK_RIGHT)) {
+        keyboard_focus_ = true;
         Arrow(key == VK_RIGHT);
         return;
     }
@@ -643,13 +672,21 @@ void SettingsDialog::DrawField(SkCanvas* canvas, Setting field) {
         DrawInput(canvas, field, *input);
         return;
     }
-    const auto check = [&](bool value) { DrawCheckbox(canvas, rect, value, entry.label, fonts_.ui, palette_); };
+    const auto check = [&](bool value) {
+        DrawCheckbox(canvas, rect, value, entry.label, fonts_.ui, palette_);
+        if (keyboard_focus_ && focus_ == field) {
+            DrawFocusRing(canvas, rect, palette_, 1.5F, 2.0F);
+        }
+    };
     switch (field) {
     case Theme:
     case Proxy: {
         const auto value = field == Theme ? kThemes.at(static_cast<std::size_t>(form_.theme)) :
                                            kProxies.at(static_cast<std::size_t>(form_.mode));
         DrawDropdownTrigger(canvas, rect, value, fonts_.ui, palette_, hover, dropdown_.open);
+        if (keyboard_focus_ && focus_ == field) {
+            DrawFocusRing(canvas, rect, palette_);
+        }
         break;
     }
     case Progress: check(form_.progress); break;
@@ -658,7 +695,12 @@ void SettingsDialog::DrawField(SkCanvas* canvas, Setting field) {
     case Revocation: check(form_.revocation); break;
     case Clipboard: check(form_.clipboard); break;
     case Startup: check(form_.startup); break;
-    case Categories: DrawFolders(canvas); break;
+    case Categories:
+        DrawFolders(canvas);
+        if (keyboard_focus_ && focus_ == field) {
+            DrawFocusRing(canvas, SkRect::MakeLTRB(15, 99, 565, 257), palette_, 1.5F, 2.0F);
+        }
+        break;
     case Tabs: {
         const TabIndicatorSpan span{.x = tab_ind_x_.current, .width = tab_ind_w_.current};
         const auto indicator =
@@ -666,6 +708,9 @@ void SettingsDialog::DrawField(SkCanvas* canvas, Setting field) {
         DrawTabBar(canvas, kBar, kTabs, active_tab_,
                    HitTestTabBar(kBar, kTabs.size(), mouse_x_, mouse_y_), fonts_.ui, palette_,
                    indicator);
+        if (keyboard_focus_ && focus_ == field) {
+            DrawFocusRing(canvas, kBar, palette_, 2.0F, 0.0F);
+        }
         break;
     }
     default: {
@@ -673,6 +718,9 @@ void SettingsDialog::DrawField(SkCanvas* canvas, Setting field) {
         const bool pressed = pressed_ == field && hover;
         DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !pressed, pressed,
                           enabled, field == Accept);
+        if (keyboard_focus_ && focus_ == field) {
+            DrawFocusRing(canvas, rect, palette_);
+        }
         break;
     }
     }
@@ -739,7 +787,10 @@ void SettingsDialog::RenderOffscreen(SkCanvas* canvas, float width, float height
         } else if (active_tab_ == 1) {
             message = SkRect::MakeXYWH(16, 264, 548, 24);
         }
-        DrawTextBox(canvas, error_text_, fonts_.ui, palette_.status_error, message);
+        (void)DrawWrappedTextBox(canvas, error_text_, fonts_.ui, palette_.status_error,
+                                 SkRect::MakeXYWH(message.x(), message.y(), message.width(),
+                                                  std::max(message.height(), 32.0F)),
+                                 TextAlign::Left, VerticalAlign::Top);
     }
     DrawDropdownPopup(canvas, dropdown_, mouse_x_, mouse_y_, fonts_.ui, palette_);
 }

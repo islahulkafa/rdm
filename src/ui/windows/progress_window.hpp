@@ -37,7 +37,6 @@ public:
 private:
     void Activate(ProgressControl control);
     void HandleKey(std::uint32_t key, bool shift);
-    void ApplyLimit(std::size_t index);
     void DrawSummary(SkCanvas* canvas, float width) const;
     void DrawDetails(SkCanvas* canvas, float width) const;
     void DrawButton(SkCanvas* canvas, ProgressControl control, std::string_view text) const;
@@ -57,7 +56,7 @@ private:
     ProgressLayout layout_;
     ProgressControl pressed_{ProgressControl::None};
     ProgressControl focus_{ProgressControl::None};
-    DropdownState limits_;
+    bool keyboard_focus_{false};
     float mouse_x_{-1.0F};
     float mouse_y_{-1.0F};
 };

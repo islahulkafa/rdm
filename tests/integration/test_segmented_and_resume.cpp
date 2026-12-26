@@ -222,3 +222,67 @@ TEST(SegmentedIntegrationTest, RecoversFromMidstreamResetAndServer429Limits) {
     ctx->Stop();
     std::filesystem::remove_all(out_dir);
 }
+
+TEST(SegmentedIntegrationTest, SameTaskPauseAndResumeReusesPartFile) {
+    auto ctx = rdm::IoContext::Create(2).value();
+    rdm::AsyncDnsResolver dns(*ctx);
+    rdm::BufferPool pool(16ULL * 1024ULL * 1024ULL);
+
+    const auto out_dir = std::filesystem::temp_directory_path() / "rdm_test_same_task_resume";
+    std::filesystem::remove_all(out_dir);
+    std::filesystem::create_directories(out_dir);
+
+    constexpr std::uint64_t kSize = 8ULL * 1024ULL * 1024ULL;
+    rdm::testing::TestServer server;
+    rdm::testing::RouteConfig route;
+    route.body_size = kSize;
+    route.etag = "\"same-v1\"";
+    route.throttle_bps = 2ULL * 1024ULL * 1024ULL;
+    server.SetRoute("/same-resume.bin", route);
+    ASSERT_TRUE(server.Start());
+
+    rdm::DownloadConfig cfg;
+    cfg.url = server.UrlFor("/same-resume.bin");
+    cfg.output_dir = out_dir;
+    cfg.preferred_filename = "same-resume.bin";
+    cfg.max_connections = 4;
+
+    auto task = rdm::DownloadTask::Create(*ctx, dns, pool, cfg);
+    std::promise<rdm::Result<std::filesystem::path>> done;
+    task->Start([&](rdm::Result<std::filesystem::path> res) { done.set_value(std::move(res)); });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (task->Snapshot().durable_bytes >= 1024ULL * 1024ULL) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    task->Pause();
+    const auto paused_snap = task->Snapshot();
+    ASSERT_GE(paused_snap.durable_bytes, 1024ULL * 1024ULL);
+    ASSERT_FALSE(paused_snap.part_path.empty());
+    const std::uint64_t hits_before = server.RequestCount("/same-resume.bin");
+
+    task->Resume();
+    const auto resume_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    rdm::TaskSnapshot resumed_snap;
+    while (std::chrono::steady_clock::now() < resume_deadline) {
+        resumed_snap = task->Snapshot();
+        if (resumed_snap.state == rdm::TaskState::Downloading) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(resumed_snap.state, rdm::TaskState::Downloading);
+    EXPECT_EQ(resumed_snap.part_path, paused_snap.part_path);
+    EXPECT_GE(resumed_snap.durable_bytes, paused_snap.durable_bytes);
+
+    auto res = done.get_future().get();
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    VerifyPatternFile(*res, kSize);
+    EXPECT_GT(server.RequestCount("/same-resume.bin"), hits_before);
+
+    ctx->Stop();
+    std::filesystem::remove_all(out_dir);
+}

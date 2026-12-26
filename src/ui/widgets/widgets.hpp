@@ -60,11 +60,23 @@ struct ContextMenuItem {
     return SkRect::MakeXYWH(rect.right() - sz - 5.0F, rect.centerY() - sz * 0.5F, sz, sz);
 }
 
+enum class VerticalAlign : std::uint8_t { Top = 0, Center = 1 };
+
 [[nodiscard]] std::string EllipsizeText(std::string_view text, const SkFont& font,
                                         float max_width);
 
+[[nodiscard]] std::vector<std::string> WrapText(std::string_view text, const SkFont& font,
+                                                float max_width);
+
 void DrawTextBox(SkCanvas* canvas, std::string_view text, const SkFont& font, ColorRgba color,
                  SkRect rect, TextAlign align = TextAlign::Left, bool ellipsize = true);
+
+float DrawWrappedTextBox(SkCanvas* canvas, std::string_view text, const SkFont& font,
+                         ColorRgba color, SkRect rect, TextAlign align = TextAlign::Left,
+                         VerticalAlign v_align = VerticalAlign::Top, float line_height = 0.0F);
+
+void DrawFocusRing(SkCanvas* canvas, SkRect rect, const ThemePalette& palette,
+                   float inset = 2.5F, float radius = 2.0F);
 
 void DrawToolbarButton(SkCanvas* canvas, SkRect rect, std::string_view label, const SkFont& font,
                        const ThemePalette& palette, bool hovered, bool active, bool enabled,

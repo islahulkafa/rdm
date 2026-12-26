@@ -77,6 +77,7 @@ private:
     ScrollState scroll_;
     std::string error_text_;
     bool cursor_visible_{true};
+    bool keyboard_focus_{false};
     float mouse_x_{-1.0F};
     float mouse_y_{-1.0F};
 };

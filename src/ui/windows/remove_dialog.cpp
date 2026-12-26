@@ -1,5 +1,7 @@
 #include "ui/windows/remove_dialog.hpp"
 
+#include "include/core/SkFontMetrics.h"
+
 #include "ui/layout/widget_state.hpp"
 #include "ui/widgets/icons.hpp"
 #include "ui/widgets/widgets.hpp"
@@ -18,13 +20,16 @@ bool RemoveDialog::Open(HWND owner, bool dark_title_bar, RemoveRequestInfo info,
     info_ = std::move(info);
     on_confirm_ = std::move(on_confirm);
     delete_files_ = false;
+    keyboard_focus_ = false;
     focus_ = RemoveControl::Remove;
     pressed_.reset();
-    Layout(440.0F, 208.0F);
+    const int dialog_h = ComputeHeight(440.0F);
+    Layout(440.0F, static_cast<float>(dialog_h));
 
     if (IsOpen()) {
         host_.SetClearColor(palette_.bg_surface);
         host_.Window().SetDarkTitleBar(dark_title_bar);
+        host_.Window().ResizeClient(440, dialog_h);
         host_.Window().ShowAndRestore();
         host_.RequestRedraw();
         return true;
@@ -32,6 +37,15 @@ bool RemoveDialog::Open(HWND owner, bool dark_title_bar, RemoveRequestInfo info,
 
     host_.SetClearColor(palette_.bg_surface);
     Win32Callbacks cb;
+    cb.on_mouse_leave = [this]() {
+        mouse_x_ = -1.0F;
+        mouse_y_ = -1.0F;
+        host_.RequestRedraw();
+    };
+    cb.on_capture_lost = [this]() {
+        pressed_.reset();
+        host_.RequestRedraw();
+    };
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
@@ -68,7 +82,7 @@ bool RemoveDialog::Open(HWND owner, bool dark_title_bar, RemoveRequestInfo info,
     opts.dark_title_bar = dark_title_bar;
     opts.owner = owner;
 
-    return host_.Create(L"Confirm Remove", 440, 208, std::move(cb), std::move(rcb), opts);
+    return host_.Create(L"Confirm Remove", 440, dialog_h, std::move(cb), std::move(rcb), opts);
 }
 
 void RemoveDialog::Close() noexcept { host_.Destroy(); }
@@ -80,8 +94,37 @@ void RemoveDialog::UpdatePalette(const ThemePalette& palette, bool dark_title_ba
     host_.RequestRedraw();
 }
 
-void RemoveDialog::Layout(float width, float height) noexcept {
-    check_rect_ = SkRect::MakeXYWH(52.0F, 112.0F, std::max(120.0F, width - 68.0F), 24.0F);
+int RemoveDialog::ComputeHeight(float width) const {
+    const float text_w = std::max(40.0F, width - 68.0F);
+    SkFontMetrics metrics{};
+    fonts_.ui.getMetrics(&metrics);
+    const float line_h = std::ceil(metrics.fDescent - metrics.fAscent + metrics.fLeading) + 2.0F;
+    float content_bottom =
+        18.0F +
+        (static_cast<float>(WrapText(BuildRemoveHeadline(info_), fonts_.ui, text_w).size()) *
+         line_h);
+    const std::string detail = BuildRemoveDetail(info_);
+    if (!detail.empty()) {
+        content_bottom +=
+            6.0F + (static_cast<float>(WrapText(detail, fonts_.ui, text_w).size()) * line_h);
+    }
+    const float total = std::ceil(content_bottom + 14.0F + 24.0F + 18.0F + DialogMetrics::kFooterH);
+    return static_cast<int>(std::clamp(total, 136.0F, 360.0F));
+}
+
+void RemoveDialog::Layout(float width, float height) {
+    const float text_w = std::max(40.0F, width - 68.0F);
+    SkFontMetrics metrics{};
+    fonts_.ui.getMetrics(&metrics);
+    const float line_h = std::ceil(metrics.fDescent - metrics.fAscent + metrics.fLeading) + 2.0F;
+    const float max_y = height - DialogMetrics::kFooterH - 34.0F;
+    float content_bottom = 18.0F + (static_cast<float>(WrapText(BuildRemoveHeadline(info_), fonts_.ui, text_w).size()) * line_h);
+    const std::string detail = BuildRemoveDetail(info_);
+    if (!detail.empty()) {
+        content_bottom += 6.0F + (static_cast<float>(WrapText(detail, fonts_.ui, text_w).size()) * line_h);
+    }
+    const float check_y = std::clamp(std::ceil(content_bottom + 14.0F), 56.0F, max_y);
+    check_rect_ = SkRect::MakeXYWH(52.0F, check_y, std::max(120.0F, width - 68.0F), 24.0F);
     const auto [primary, cancel] = ComputeDialogFooterButtons(width, height, 88.0F, 84.0F);
     remove_btn_ = ToSkRect(primary);
     cancel_btn_ = ToSkRect(cancel);
@@ -131,6 +174,7 @@ void RemoveDialog::Activate(RemoveControl control) {
 void RemoveDialog::MouseDown(float x, float y) {
     pressed_.reset();
     if (const auto hit = HitTest(x, y)) {
+        keyboard_focus_ = false;
         focus_ = *hit;
         pressed_ = *hit;
     }
@@ -150,10 +194,12 @@ void RemoveDialog::Key(std::uint32_t key, bool shift) {
         return;
     }
     if (key == VK_TAB) {
+        keyboard_focus_ = true;
         focus_ = shift ? PrevRemoveControl(focus_) : NextRemoveControl(focus_);
         return;
     }
     if (key == VK_LEFT || key == VK_RIGHT) {
+        keyboard_focus_ = true;
         focus_ = (key == VK_RIGHT) ? NextRemoveControl(focus_) : PrevRemoveControl(focus_);
         return;
     }
@@ -178,19 +224,28 @@ void RemoveDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
 
     DrawIcon(canvas, IconId::AlertTriangle, SkRect::MakeXYWH(16.0F, 20.0F, 24.0F, 24.0F),
              palette_.status_warning, 1.8F);
-    DrawTextBox(canvas, BuildRemoveHeadline(info_), fonts_.ui, palette_.text_primary,
-                SkRect::MakeXYWH(52.0F, 18.0F, width - 68.0F, 24.0F), TextAlign::Left, true);
+    const float text_w = std::max(40.0F, width - 68.0F);
+    const float detail_limit = std::max(24.0F, check_rect_.top() - 26.0F);
+    const float headline_h = DrawWrappedTextBox(
+        canvas, BuildRemoveHeadline(info_), fonts_.ui, palette_.text_primary,
+        SkRect::MakeXYWH(52.0F, 18.0F, text_w, detail_limit), TextAlign::Left, VerticalAlign::Top);
 
     const std::string detail = BuildRemoveDetail(info_);
     if (!detail.empty()) {
+        const float detail_top = 18.0F + headline_h + 6.0F;
+        const float detail_h = std::max(0.0F, check_rect_.top() - 8.0F - detail_top);
         const ColorRgba col =
             info_.active_count > 0U ? palette_.status_warning : palette_.text_secondary;
-        DrawTextBox(canvas, detail, fonts_.ui, col,
-                    SkRect::MakeXYWH(52.0F, 48.0F, width - 68.0F, 40.0F), TextAlign::Left, true);
+        (void)DrawWrappedTextBox(canvas, detail, fonts_.ui, col,
+                                 SkRect::MakeXYWH(52.0F, detail_top, text_w, detail_h),
+                                 TextAlign::Left, VerticalAlign::Top);
     }
 
     DrawCheckbox(canvas, check_rect_, delete_files_, "Also delete file(s) from disk", fonts_.ui,
                  palette_);
+    if (keyboard_focus_ && focus_ == RemoveControl::DeleteFiles) {
+        DrawFocusRing(canvas, check_rect_, palette_, 1.0F, 2.0F);
+    }
 
     DrawClassicDialogFooter(canvas, width, height, palette_, "", nullptr);
     const auto draw_btn = [&](RemoveControl id, SkRect rect, std::string_view label,
@@ -199,6 +254,9 @@ void RemoveDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
         const bool down = pressed_.has_value() && *pressed_ == id && hover;
         DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !down, down, true,
                           false, destructive);
+        if (keyboard_focus_ && focus_ == id) {
+            DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
+        }
     };
     draw_btn(RemoveControl::Remove, remove_btn_, "Remove", true);
     draw_btn(RemoveControl::Cancel, cancel_btn_, "Cancel", false);

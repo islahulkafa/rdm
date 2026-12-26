@@ -232,3 +232,55 @@ TEST(EngineManagementTest, UpdatesPropertiesPriorityAndRollsBackFailedSettingsSa
     engine.Stop();
     std::filesystem::remove_all(dir);
 }
+
+TEST(DiskWriterTest, NotifyOnDrainNeverRecursesWhenBackpressured) {
+    const auto dir = std::filesystem::temp_directory_path() / "rdm_test_diskwriter_drain";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    auto ctx_res = rdm::IoContext::Create(2);
+    ASSERT_TRUE(ctx_res.has_value());
+    auto& ctx = **ctx_res;
+
+    // Buffer pool is larger than DiskWriter's backpressure cap (the exact real-world ratio:
+    // 64 MiB pool vs 32 MiB max_outstanding_bytes).
+    rdm::BufferPool pool(64U * 1024U, 1024U * 1024U);
+    auto dw_res = rdm::DiskWriter::Create(
+        ctx, pool, dir / "payload.part", false, [](std::uint64_t, std::uint64_t) {},
+        [](rdm::Error) {}, 256U * 1024U);
+    ASSERT_TRUE(dw_res.has_value());
+    auto dw = *dw_res;
+    ASSERT_TRUE(dw->Preallocate(1024U * 1024U).has_value());
+
+    std::vector<std::byte> oversized(512U * 1024U);
+    EXPECT_FALSE(dw->Submit(0, oversized));
+
+    int sync_depth = 0;
+    int max_sync_depth = 0;
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool callback_ran = false;
+    {
+        sync_depth = 1;
+        dw->NotifyOnDrain([&]() {
+            {
+                std::scoped_lock lk(done_mu);
+                callback_ran = true;
+                max_sync_depth = std::max(max_sync_depth, sync_depth);
+            }
+            done_cv.notify_all();
+        });
+        sync_depth = 0;
+    }
+
+    EXPECT_EQ(max_sync_depth, 0)
+        << "NotifyOnDrain invoked callback synchronously (causes stack overflow with FlushWorkerStaging)";
+    {
+        std::unique_lock lk(done_mu);
+        EXPECT_TRUE(done_cv.wait_for(lk, std::chrono::seconds(2), [&] { return callback_ran; }));
+    }
+
+    dw->Close();
+    ctx.Stop();
+    std::filesystem::remove_all(dir);
+}
