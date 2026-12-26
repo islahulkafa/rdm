@@ -13,12 +13,16 @@
 #include <fstream>
 
 #include "base/json.hpp"
+#include "base/log.hpp"
 #include "base/utf.hpp"
 #include "engine/file_naming.hpp"
+#include "os/dpapi.hpp"
 
 namespace rdm {
 
 namespace {
+
+constexpr std::string_view kProxyPasswordPurpose{"rdm.proxy.password"};
 
 std::string ToLowerAscii(std::string_view s) {
     std::string out;
@@ -153,7 +157,11 @@ Result<void> SaveSettingsAtomic(const std::filesystem::path& path, const AppSett
     proxy["host"] = settings.proxy.host;
     proxy["port"] = static_cast<std::int64_t>(settings.proxy.port);
     proxy["username"] = settings.proxy.username;
-    proxy["password"] = settings.proxy.password;
+    auto protected_password = ProtectSecretString(settings.proxy.password, kProxyPasswordPurpose);
+    if (!protected_password) {
+        return std::unexpected(protected_password.error());
+    }
+    proxy["password"] = std::move(*protected_password);
     root["proxy"] = std::move(proxy);
 
     JsonObject sched;
@@ -253,7 +261,12 @@ Result<AppSettings> LoadSettings(const std::filesystem::path& path,
             out.proxy.username = u->AsString();
         }
         if (const auto* pw = p->Find("password"); pw != nullptr && pw->IsString()) {
-            out.proxy.password = pw->AsString();
+            auto password = UnprotectSecretString(pw->AsString(), kProxyPasswordPurpose);
+            if (password) {
+                out.proxy.password = std::move(*password);
+            } else {
+                TryLog(LogLevel::Warn, "settings", "Saved proxy password could not be loaded");
+            }
         }
     }
 

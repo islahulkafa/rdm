@@ -7,6 +7,7 @@
 #include "include/core/SkCanvas.h"
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 
 namespace rdm {
@@ -14,6 +15,7 @@ namespace rdm {
 struct AboutDialogInfo {
     bool portable{false};
     std::filesystem::path state_dir;
+    std::function<void()> on_open_crashes;
 };
 
 class AboutDialog {
@@ -29,7 +31,7 @@ public:
     void RenderOffscreen(SkCanvas* canvas, float width, float height);
 
 private:
-    enum class Control { OpenFolder, CopyInfo, Close };
+    enum class Control { OpenFolder, OpenCrashes, CopyInfo, Close };
 
     void Layout(float width, float height) noexcept;
     void Activate(Control control);
@@ -47,6 +49,7 @@ private:
     Control focus_{Control::Close};
     std::optional<Control> pressed_;
     SkRect folder_btn_{SkRect::MakeEmpty()};
+    SkRect crashes_btn_{SkRect::MakeEmpty()};
     SkRect copy_btn_{SkRect::MakeEmpty()};
     SkRect close_btn_{SkRect::MakeEmpty()};
     float mouse_x_{-1.0F};

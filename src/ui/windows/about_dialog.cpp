@@ -83,8 +83,9 @@ void AboutDialog::UpdatePalette(const ThemePalette& palette, bool dark_title_bar
 void AboutDialog::Layout(float width, float height) noexcept {
     const float btn_y = (height - DialogMetrics::kFooterH) +
                         ((DialogMetrics::kFooterH - DialogMetrics::kButtonH) * 0.5F);
-    folder_btn_ = SkRect::MakeXYWH(16.0F, btn_y, 120.0F, DialogMetrics::kButtonH);
-    copy_btn_ = SkRect::MakeXYWH(144.0F, btn_y, 118.0F, DialogMetrics::kButtonH);
+    folder_btn_ = SkRect::MakeXYWH(16.0F, btn_y, 100.0F, DialogMetrics::kButtonH);
+    crashes_btn_ = SkRect::MakeXYWH(124.0F, btn_y, 104.0F, DialogMetrics::kButtonH);
+    copy_btn_ = SkRect::MakeXYWH(236.0F, btn_y, 100.0F, DialogMetrics::kButtonH);
     close_btn_ =
         SkRect::MakeXYWH(width - 16.0F - 76.0F, btn_y, 76.0F, DialogMetrics::kButtonH);
 }
@@ -92,6 +93,7 @@ void AboutDialog::Layout(float width, float height) noexcept {
 SkRect AboutDialog::ControlRect(Control control) const noexcept {
     switch (control) {
     case Control::OpenFolder: return !info_.state_dir.empty() ? folder_btn_ : SkRect::MakeEmpty();
+    case Control::OpenCrashes: return info_.on_open_crashes ? crashes_btn_ : SkRect::MakeEmpty();
     case Control::CopyInfo: return copy_btn_;
     case Control::Close: return close_btn_;
     }
@@ -99,7 +101,7 @@ SkRect AboutDialog::ControlRect(Control control) const noexcept {
 }
 
 std::optional<AboutDialog::Control> AboutDialog::HitTest(float x, float y) const noexcept {
-    for (const auto c : {Control::OpenFolder, Control::CopyInfo, Control::Close}) {
+    for (const auto c : {Control::OpenFolder, Control::OpenCrashes, Control::CopyInfo, Control::Close}) {
         if (ControlRect(c).contains(x, y)) {
             return c;
         }
@@ -112,6 +114,11 @@ void AboutDialog::Activate(Control control) {
     case Control::OpenFolder:
         if (!info_.state_dir.empty()) {
             (void)ShellOpenFile(info_.state_dir);
+        }
+        break;
+    case Control::OpenCrashes:
+        if (info_.on_open_crashes) {
+            info_.on_open_crashes();
         }
         break;
     case Control::CopyInfo: {
@@ -150,8 +157,12 @@ void AboutDialog::Key(std::uint32_t key, bool shift) {
     }
     if (key == VK_TAB || key == VK_LEFT || key == VK_RIGHT) {
         const bool back = shift || (key == VK_LEFT);
-        constexpr std::array<Control, 3> kOrder{Control::OpenFolder, Control::CopyInfo,
-                                                Control::Close,};
+        constexpr std::array kOrder{
+            Control::OpenFolder,
+            Control::OpenCrashes,
+            Control::CopyInfo,
+            Control::Close,
+        };
         std::size_t idx = 0;
         for (std::size_t i = 0; i < kOrder.size(); ++i) {
             if (kOrder.at(i) == focus_) {
@@ -241,9 +252,17 @@ void AboutDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         const bool down = pressed_.has_value() && *pressed_ == id && hover;
         DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !down, down, enabled,
                           primary);
+        if (enabled && focus_ == id) {
+            SkPaint focus;
+            focus.setColor(ToSkColor(palette_.border_strong));
+            focus.setStyle(SkPaint::kStroke_Style);
+            canvas->drawRect(rect.makeInset(2.5F, 2.5F), focus);
+        }
     };
-    draw_btn(Control::OpenFolder, folder_btn_, "Open Data Folder", !info_.state_dir.empty(), false);
-    draw_btn(Control::CopyInfo, copy_btn_, copied_ ? "Copied" : "Copy System Info", true, false);
+    draw_btn(Control::OpenFolder, folder_btn_, "Open Data", !info_.state_dir.empty(), false);
+    draw_btn(Control::OpenCrashes, crashes_btn_, "Crash Logs",
+             static_cast<bool>(info_.on_open_crashes), false);
+    draw_btn(Control::CopyInfo, copy_btn_, copied_ ? "Copied" : "Copy Info", true, false);
     draw_btn(Control::Close, close_btn_, "Close", true, true);
 }
 

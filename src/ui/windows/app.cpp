@@ -2,17 +2,21 @@
 
 #include "base/log.hpp"
 #include "base/utf.hpp"
+#include "base/version.hpp"
 #include "engine/batch_parser.hpp"
 #include "host/native_messaging.hpp"
 #include "http/url.hpp"
+#include "os/crash_handler.hpp"
 #include "os/paths.hpp"
 #include "ui/platform/windows_integration.hpp"
 
 #include "include/core/SkImageInfo.h"
+#include "include/core/SkPixmap.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 
 #include <chrono>
 #include <cctype>
+#include <format>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -115,6 +119,22 @@ bool App::InitEngineAndState(const AppStartupOptions& opts, bool load_state) {
     ui_state_path_ = state_dir_ / "ui_state.json";
 
     if (load_state) {
+        InstallCrashHandler(state_dir_, CoreVersion());
+        crash_reporting_active_ = true;
+        try {
+            GlobalLogger().SetSink([](const LogEntry&) noexcept {
+                try {
+                    static std::mutex snapshot_mutex;
+                    std::scoped_lock lock(snapshot_mutex);
+                    UpdateCrashLogSnapshot(GlobalLogger().RedactedTail());
+                } catch (...) {
+                    return; // Preserve the last published snapshot.
+                }
+            });
+            TryLog(LogLevel::Info, "ui", "Desktop session started");
+        } catch (...) {
+            OutputDebugStringW(L"RDM: crash log sink unavailable.\n");
+        }
         if (auto loaded_ui = LoadUiState(ui_state_path_)) {
             ui_state_ = *loaded_ui;
         }
@@ -126,8 +146,9 @@ bool App::InitEngineAndState(const AppStartupOptions& opts, bool load_state) {
 
     auto eng_res = Engine::Create(state_dir_, std::move(eopts));
     if (!eng_res) {
-        GlobalLogger().Log(LogLevel::Error, "ui",
-                           "Engine::Create failed: " + eng_res.error().message);
+        const auto& error = eng_res.error();
+        TryLog(LogLevel::Error, "ui", "Engine initialization failed (code {}, detail {})",
+               static_cast<int>(error.code), error.detail_code);
         return false;
     }
     engine_ = std::move(*eng_res);
@@ -178,7 +199,30 @@ void App::ShutdownAll() noexcept {
         engine_.reset();
     }
     gpu_.Shutdown();
+    if (crash_reporting_active_) {
+        try {
+            GlobalLogger().SetSink({});
+        } catch (...) {
+            OutputDebugStringW(L"RDM: crash log sink could not be cleared.\n");
+        }
+        UninstallCrashHandler();
+        crash_reporting_active_ = false;
+    }
     single_instance_.Release();
+}
+
+void App::OpenCrashDirectory() const {
+    const auto directory = state_dir_ / L"crashes";
+    std::error_code ec;
+    (void)std::filesystem::create_directories(directory, ec);
+    if (!ec) {
+        const DWORD attributes = GetFileAttributesW(directory.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U &&
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U) {
+            (void)ShellOpenFile(directory);
+        }
+    }
 }
 
 int App::Run(const AppStartupOptions& opts) {
@@ -277,8 +321,13 @@ int App::Run(const AppStartupOptions& opts) {
     };
     actions.on_open_about = [this]() {
         about_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(),
-                         AboutDialogInfo{.portable = portable_, .state_dir = state_dir_});
+                         AboutDialogInfo{
+                             .portable = portable_,
+                             .state_dir = state_dir_,
+                             .on_open_crashes = [this] { OpenCrashDirectory(); },
+                         });
     };
+    actions.on_open_crashes = [this] { OpenCrashDirectory(); };
     actions.on_open_progress = [this](DownloadId id) { OpenProgressWindow(id); };
     actions.on_request_remove = [this](std::vector<DownloadId> ids) {
         RemoveRequestInfo req;
@@ -378,6 +427,7 @@ int App::Run(const AppStartupOptions& opts) {
     });
 
     main_window_->OnSnapshot(engine_->Snapshot(), true);
+    main_window_->SetCrashNotice(ConsumeNewCrashNotice(state_dir_));
 
     const auto host_exe = CurrentExeDirectory() / L"rdm_host.exe";
     if (std::filesystem::exists(host_exe)) {
@@ -600,7 +650,8 @@ int App::RunSelfTest() {
         return 2;
     }
 
-    auto render_check = [&](int w, int h, auto&& draw_fn) -> bool {
+    auto render_check = [&](int w, int h, auto&& draw_fn,
+                            std::optional<bool> warning_banner = std::nullopt) -> bool {
         const SkImageInfo info = SkImageInfo::MakeN32Premul(w, h);
         sk_sp<SkSurface> surf =
             SkSurfaces::RenderTarget(gpu_.GrContext(), skgpu::Budgeted::kNo, info);
@@ -618,6 +669,11 @@ int App::RunSelfTest() {
         std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
         if (!surf->readPixels(info, pixels.data(), static_cast<std::size_t>(w) * 4U, 0, 0)) {
             return false;
+        }
+        if (warning_banner.has_value()) {
+            const SkPixmap image(info, pixels.data(), static_cast<std::size_t>(w) * 4U);
+            const bool warning_accent = image.getColor(1, 100) == ToSkColor(palette_.status_warning);
+            return warning_accent == *warning_banner;
         }
         const std::uint32_t bg = pixels.front();
         return std::any_of(pixels.begin(), pixels.end(), [bg](std::uint32_t p) { return p != bg; });
@@ -647,7 +703,13 @@ int App::RunSelfTest() {
     pw.UpdateFromSnapshot(sample_item, false);
 
     bool ok = true;
-    ok &= render_check(1160, 680, [&](SkCanvas* c, float w, float h) { mw.RenderOffscreen(c, w, h); });
+    const auto render_main = [&mw](SkCanvas* c, float w, float h) { mw.RenderOffscreen(c, w, h); };
+    ok &= render_check(1160, 680, render_main);
+    ok &= render_check(1160, 680, render_main, false);
+    mw.SetCrashNotice(CrashNotice{});
+    ok &= render_check(1160, 680, render_main, true);
+    mw.SetCrashNotice(std::nullopt);
+    ok &= render_check(1160, 680, render_main, false);
     ok &= render_check(520, 232, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
     ok &= render_check(560, 216, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(540, 416, [&](SkCanvas* c, float w, float h) { properties_dlg_->RenderOffscreen(c, w, h); });
@@ -656,7 +718,6 @@ int App::RunSelfTest() {
     ok &= render_check(500, 360, [&](SkCanvas* c, float w, float h) { scheduler_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(500, 216, [&](SkCanvas* c, float w, float h) { complete_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(440, 208, [&](SkCanvas* c, float w, float h) { remove_dlg_->RenderOffscreen(c, w, h); });
-    ok &= render_check(480, 364, [&](SkCanvas* c, float w, float h) { about_dlg_->RenderOffscreen(c, w, h); });
 
     const std::string long_probe = "2.45 GiB | Resumable (Range)";
     const float full_probe_w =
@@ -668,12 +729,39 @@ int App::RunSelfTest() {
     ok &= !ell_near.empty() && !ell_narrow.empty() && !ell_utf8.empty();
 
     // Exercise real Win32Window + WindowSurface creation/destruction for MainWindow, AddUrlDialog, ProgressWindow
+    int open_crashes_count = 0;
+    MainWindowActions actions;
+    actions.on_open_crashes = [&open_crashes_count] { ++open_crashes_count; };
     main_window_ = std::make_unique<MainWindow>(gpu_, *engine_, fonts_, palette_, ui_state_,
-                                                MainWindowActions{});
+                                                std::move(actions));
     if (!main_window_->Create(true, true)) {
         ok = false;
     } else {
         Win32Window::PumpPendingMessages();
+        const HWND hwnd = main_window_->Hwnd();
+        main_window_->SetCrashNotice(CrashNotice{});
+        (void)SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        (void)SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+        ok &= open_crashes_count == 1;
+        (void)SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        (void)SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
+        const auto render_live_main = [this](SkCanvas* c, float w, float h) {
+            main_window_->RenderOffscreen(c, w, h);
+        };
+        ok &= render_check(1160, 680, render_live_main, false);
+
+        ok &= about_dlg_->Open(hwnd, true, AboutDialogInfo{
+                                               .portable = true,
+                                               .state_dir = temp_dir,
+                                               .on_open_crashes = [] {},
+                                           });
+        Win32Window::PumpPendingMessages();
+        ok &= render_check(480, 364, [this](SkCanvas* c, float w, float h) {
+            about_dlg_->RenderOffscreen(c, w, h);
+        });
+        about_dlg_->Close();
+        Win32Window::PumpPendingMessages();
+
         AddUrlPrefill prefill;
         prefill.url = "https://example.com/selftest.zip";
         prefill.filename = "selftest.zip";

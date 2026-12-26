@@ -702,7 +702,7 @@ void SettingsDialog::DrawPage(SkCanvas* canvas) {
         divider(96);
         hint(440, 114, "Port");
         if (form_.Manual()) {
-            hint(136, 224, "Saved proxy passwords are stored as plain text.");
+            hint(136, 224, "Saved proxy passwords are protected by Windows.");
         }
         break;
     case 4:

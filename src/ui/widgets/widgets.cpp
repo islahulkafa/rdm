@@ -4,8 +4,10 @@
 #include "include/core/SkPath.h"
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkRRect.h"
+#include "include/effects/SkGradient.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 
 namespace rdm {
@@ -1181,31 +1183,54 @@ void DrawRdmLogo(SkCanvas* canvas, SkRect rect, const ThemePalette& palette) {
     const float side = std::min(rect.width(), rect.height());
     const float cx = rect.centerX();
     const float cy = rect.centerY();
-    const float s = side / 24.0F;
+    const float s = (side * 0.90F) / 100.0F;
 
     canvas->save();
-    canvas->translate(cx - 12.0F * s, cy - 12.0F * s);
+    canvas->translate(cx - (50.0F * s), cy - (50.0F * s));
     canvas->scale(s, s);
 
-    auto draw_chevron = [&](float y_top, float thickness, SkColor color) {
-        SkPathBuilder pb;
-        pb.moveTo(4.0F, y_top);
-        pb.lineTo(12.0F, y_top + 5.4F);
-        pb.lineTo(20.0F, y_top);
-        pb.lineTo(20.0F, y_top + thickness);
-        pb.lineTo(12.0F, y_top + 5.4F + thickness);
-        pb.lineTo(4.0F, y_top + thickness);
-        pb.close();
+    SkPathBuilder pb;
+    // Top-left lobe
+    pb.moveTo(28.0F, 0.0F);
+    pb.lineTo(30.0F, 0.0F);
+    pb.lineTo(30.0F, 30.0F);
+    pb.arcTo(SkRect::MakeXYWH(-30.0F, 0.0F, 60.0F, 60.0F), 0.0F, 90.0F, false);
+    pb.lineTo(0.0F, 28.0F);
+    pb.arcTo(SkRect::MakeXYWH(0.0F, 0.0F, 56.0F, 56.0F), 180.0F, 90.0F, false);
+    pb.close();
 
-        SkPaint p;
-        p.setAntiAlias(true);
-        p.setColor(color);
-        canvas->drawPath(pb.detach(), p);
+    // Center S-body
+    pb.moveTo(42.0F, 0.0F);
+    pb.lineTo(100.0F, 0.0F);
+    pb.lineTo(100.0F, 28.0F);
+    pb.arcTo(SkRect::MakeXYWH(58.0F, 28.0F, 84.0F, 84.0F), -90.0F, -90.0F, false);
+    pb.lineTo(58.0F, 100.0F);
+    pb.lineTo(0.0F, 100.0F);
+    pb.lineTo(0.0F, 72.0F);
+    pb.arcTo(SkRect::MakeXYWH(-42.0F, -12.0F, 84.0F, 84.0F), 90.0F, -90.0F, false);
+    pb.close();
+
+    // Bottom-right lobe
+    pb.moveTo(70.0F, 100.0F);
+    pb.lineTo(72.0F, 100.0F);
+    pb.arcTo(SkRect::MakeXYWH(44.0F, 44.0F, 56.0F, 56.0F), 90.0F, -90.0F, false);
+    pb.lineTo(100.0F, 40.0F);
+    pb.arcTo(SkRect::MakeXYWH(70.0F, 40.0F, 60.0F, 60.0F), -90.0F, -90.0F, false);
+    pb.close();
+
+    const std::array<SkPoint, 2> pts = {{{.fX = 0.0F, .fY = 0.0F}, {.fX = 100.0F, .fY = 100.0F}}};
+    const std::array<SkColor4f, 3> colors = {
+        SkColor4f::FromColor(SkColorSetARGB(255, 0x4E, 0xA8, 0xFF)),
+        SkColor4f::FromColor(SkColorSetARGB(255, 0x24, 0x7C, 0xE0)),
+        SkColor4f::FromColor(SkColorSetARGB(255, 0x18, 0x5A, 0xB5)),
     };
+    const std::array<float, 3> pos = {0.0F, 0.5F, 1.0F};
+    SkGradient grad(SkGradient::Colors(colors, pos, SkTileMode::kClamp), {});
 
-    draw_chevron(3.20F, 2.10F, SkColorSetARGB(255, 0x18, 0x5A, 0xB5));
-    draw_chevron(6.50F, 2.25F, SkColorSetARGB(255, 0x24, 0x7C, 0xE0));
-    draw_chevron(10.05F, 5.35F, SkColorSetARGB(255, 0x4E, 0xA8, 0xFF));
+    SkPaint p;
+    p.setAntiAlias(true);
+    p.setShader(SkShaders::LinearGradient(pts.data(), grad));
+    canvas->drawPath(pb.detach(), p);
 
     canvas->restore();
 }

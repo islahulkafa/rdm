@@ -39,5 +39,6 @@ Desktop GUI flags:
 | `--portable` | Use `./state` beside `rdm.exe` regardless of `rdm.portable` marker |
 | `--minimized` | Start hidden in the system tray |
 | `--register-browser` | Write Chrome/Edge/Firefox native messaging manifests and HKCU registry keys, then exit |
+| `--extension-id <id>` | Override the Chrome/Edge extension ID used with `--register-browser` |
 | `--selftest` | Render all windows and dialogs offscreen via D3D12 Skia and exit `0` |
 | `<http(s)://...>` | Forward URL to the running single instance via named pipe, or open Add URL dialog |

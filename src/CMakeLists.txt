@@ -50,7 +50,9 @@ target_link_libraries(rdm_os_crypto
 )
 
 add_library(rdm_os STATIC
+    os/crash_handler.cpp
     os/dns.cpp
+    os/dpapi.cpp
     os/file_io.cpp
     os/iocp.cpp
     os/paths.cpp
@@ -248,6 +250,10 @@ if(WIN32 AND RDM_HAS_SKIA)
         ui/windows/settings_dialog.cpp
         ui/windows/skia_window_host.cpp
         ui/platform/rdm.rc
+    )
+
+    set_source_files_properties(ui/platform/rdm.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/rdm.ico"
     )
 
     target_compile_features(rdm PRIVATE cxx_std_23)

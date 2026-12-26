@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/engine.hpp"
+#include "os/crash_handler.hpp"
 #include "ui/layout/animation.hpp"
 #include "ui/layout/table_model.hpp"
 #include "ui/layout/theme.hpp"
@@ -35,6 +36,7 @@ struct MainWindowActions {
     std::function<void()> on_open_settings;
     std::function<void()> on_open_scheduler;
     std::function<void()> on_open_about;
+    std::function<void()> on_open_crashes;
     std::function<void(DownloadId)> on_open_progress;
     std::function<void(std::vector<DownloadId>)> on_request_remove;
     std::function<void()> on_toggle_clipboard_monitor;
@@ -55,6 +57,7 @@ public:
     void Destroy() noexcept;
 
     void OnSnapshot(std::shared_ptr<const EngineSnapshot> snap, bool force_redraw = false);
+    void SetCrashNotice(const std::optional<CrashNotice>& notice);
     void UpdatePalette(bool dark_title_bar) noexcept;
     void SyncUiStateToPlacement() noexcept;
     void RequestRedraw() noexcept { host_.RequestRedraw(); }
@@ -67,6 +70,8 @@ public:
     [[nodiscard]] std::vector<DownloadId> SelectedIds() const;
 
 private:
+    enum class CrashAction { Open, Dismiss };
+
     enum class SidebarFilterKind {
         All,
         Unfinished,
@@ -119,6 +124,8 @@ private:
     void Layout(float width, float height);
     void UpdateToolbarEnablement();
     void DispatchToolbarAction(int id);
+    void ActivateCrashAction(CrashAction action);
+    [[nodiscard]] std::optional<CrashAction> HitTestCrashAction(float x, float y) const noexcept;
     void OpenMenuBarDropdown(std::size_t menu_idx);
     void OpenSpeedLimiterMenu(float x, float y);
     void OpenContextMenuAt(float x, float y);
@@ -158,6 +165,12 @@ private:
     std::vector<ToolbarButton> toolbar_btns_;
     SkRect menu_bar_rect_{SkRect::MakeEmpty()};
     SkRect toolbar_rect_{SkRect::MakeEmpty()};
+    bool crash_notice_visible_{false};
+    SkRect crash_banner_rect_{SkRect::MakeEmpty()};
+    SkRect crash_open_rect_{SkRect::MakeEmpty()};
+    SkRect crash_dismiss_rect_{SkRect::MakeEmpty()};
+    std::optional<CrashAction> crash_focus_;
+    std::optional<CrashAction> crash_pressed_;
     SkRect search_bar_rect_{SkRect::MakeEmpty()};
     SkRect search_rect_{SkRect::MakeEmpty()};
     SkRect search_close_rect_{SkRect::MakeEmpty()};

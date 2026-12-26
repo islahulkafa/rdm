@@ -1,5 +1,7 @@
 #include "engine/engine.hpp"
 
+#include "os/dpapi.hpp"
+
 #include <algorithm>
 #include <chrono>
 
@@ -16,6 +18,11 @@ std::int64_t NowEpochSec() noexcept {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+void LogEngineError(std::string_view event, const Error& error) noexcept {
+    TryLog(LogLevel::Warn, "engine", "{} code={} detail={}", event,
+           static_cast<int>(error.code), error.detail_code);
 }
 
 } // namespace
@@ -43,6 +50,7 @@ Result<std::unique_ptr<Engine>> Engine::Create(std::filesystem::path state_dir,
                                                EngineOptions opts) {
     auto io = IoContext::Create(opts.io_workers);
     if (!io.has_value()) {
+        LogEngineError("Engine initialization failed", io.error());
         return std::unexpected(io.error());
     }
 
@@ -54,6 +62,8 @@ Result<std::unique_ptr<Engine>> Engine::Create(std::filesystem::path state_dir,
         auto s_res = LoadSettings(state_dir / L"settings.json", dl_dir);
         if (s_res.has_value()) {
             settings = std::move(*s_res);
+        } else {
+            LogEngineError("Settings load failed; using defaults", s_res.error());
         }
     }
 
@@ -73,9 +83,13 @@ Result<std::unique_ptr<Engine>> Engine::Create(std::filesystem::path state_dir,
                 eng->items_.emplace(id, std::move(loaded_item));
             }
             eng->next_id_ = max_id + 1;
+            TryLog(LogLevel::Info, "engine", "Library loaded count={}", lib_res->size());
+        } else {
+            LogEngineError("Library load failed; starting with an empty library", lib_res.error());
         }
     }
 
+    TryLog(LogLevel::Info, "engine", "Engine initialized");
     eng->RebuildSnapshot(false);
     eng->ArmPeriodicTick();
     return eng;
@@ -142,6 +156,9 @@ void Engine::SetPostActionCallback(PostActionCallback cb) {
 }
 
 Result<DownloadId> Engine::AddDownload(AddDownloadRequest req) {
+    if (req.cookies.size() > kMaxDpapiSecretBytes) {
+        return MakeError(ErrorCode::OutOfRange, "Download cookies exceed the storage limit");
+    }
     auto parsed = Url::Parse(req.url);
     if (!parsed.has_value()) {
         return std::unexpected(parsed.error());
@@ -218,6 +235,7 @@ Result<DownloadId> Engine::AddDownload(AddDownloadRequest req) {
         library_dirty_ = true;
     }
 
+    TryLog(LogLevel::Info, "download", "Download added id={}", id);
     if (task_to_start) {
         LaunchItemTask(id, task_to_start);
     }
@@ -226,6 +244,7 @@ Result<DownloadId> Engine::AddDownload(AddDownloadRequest req) {
 }
 
 void Engine::LaunchItemTask(DownloadId id, const std::shared_ptr<DownloadTask>& task) {
+    TryLog(LogLevel::Info, "download", "Download starting id={}", id);
     task->Start([this, id](Result<std::filesystem::path> res) { OnTaskDone(id, std::move(res)); });
 }
 
@@ -235,11 +254,13 @@ void Engine::OnTaskDone(DownloadId id, Result<std::filesystem::path> res) {
     }
 
     CompletionCallback cb;
+    bool tracked = false;
     std::vector<std::pair<DownloadId, std::shared_ptr<DownloadTask>>> to_start;
     {
         std::scoped_lock lock(mutex_);
         const auto it = items_.find(id);
         if (it != items_.end()) {
+            tracked = true;
             auto& item = it->second;
             if (item.task) {
                 const auto snap = item.task->Snapshot();
@@ -272,6 +293,13 @@ void Engine::OnTaskDone(DownloadId id, Result<std::filesystem::path> res) {
         }
     }
 
+    if (tracked && res.has_value()) {
+        TryLog(LogLevel::Info, "download", "Download completed id={}", id);
+    } else if (tracked && res.error().code != ErrorCode::Cancelled) {
+        TryLog(LogLevel::Warn, "download", "Download failed id={} code={} detail={}", id,
+               static_cast<int>(res.error().code), res.error().detail_code);
+    }
+
     for (auto& [qid, qtask] : to_start) {
         LaunchItemTask(qid, qtask);
     }
@@ -294,6 +322,7 @@ Result<void> Engine::Pause(DownloadId id) {
         task = it->second.task;
         library_dirty_ = true;
     }
+    TryLog(LogLevel::Info, "download", "Download paused id={}", id);
     if (task) {
         task->Pause();
         std::scoped_lock lock(mutex_);
@@ -428,12 +457,18 @@ Result<void> Engine::RefreshUrl(DownloadId id, std::string new_url) {
         library_dirty_ = true;
     }
     if (task) {
-        return task->RefreshUrl(std::move(new_url));
+        if (auto result = task->RefreshUrl(std::move(new_url)); !result.has_value()) {
+            return result;
+        }
     }
+    TryLog(LogLevel::Info, "download", "Download URL refreshed id={}", id);
     return {};
 }
 
 Result<void> Engine::UpdateDownloadProperties(DownloadId id, DownloadPropertiesPatch patch) {
+    if (patch.cookies.size() > kMaxDpapiSecretBytes) {
+        return MakeError(ErrorCode::OutOfRange, "Download cookies exceed the storage limit");
+    }
     auto parsed = Url::Parse(patch.url);
     if (!parsed.has_value()) {
         return std::unexpected(parsed.error());
@@ -683,11 +718,14 @@ Result<void> Engine::UpdateSettings(AppSettings next) {
     }
     auto res = SaveSettingsAtomic(state_dir_ / L"settings.json", next);
     if (!res.has_value()) {
-        std::scoped_lock lock(mutex_);
-        settings_ = std::move(prev);
-        global_limiter_.SetRate(settings_.global_speed_limit_bps);
-        queue_.SetMaxConcurrent(settings_.max_concurrent_downloads);
-        scheduler_.Configure(settings_.scheduler);
+        {
+            std::scoped_lock lock(mutex_);
+            settings_ = std::move(prev);
+            global_limiter_.SetRate(settings_.global_speed_limit_bps);
+            queue_.SetMaxConcurrent(settings_.max_concurrent_downloads);
+            scheduler_.Configure(settings_.scheduler);
+        }
+        LogEngineError("Settings save failed", res.error());
         return res;
     }
     return {};
@@ -791,7 +829,10 @@ void Engine::SaveLibraryNow() {
         library_dirty_ = false;
         last_save_ = std::chrono::steady_clock::now();
     }
-    (void)SaveLibraryAtomic(state_dir_ / L"downloads.json", recs);
+    if (const auto saved = SaveLibraryAtomic(state_dir_ / L"downloads.json", recs);
+        !saved.has_value()) {
+        LogEngineError("Library save failed", saved.error());
+    }
 }
 
 void Engine::ArmPeriodicTick() {
@@ -834,11 +875,15 @@ void Engine::ArmPeriodicTick() {
         }
 
         if (sched_dec.start_queue) {
+            TryLog(LogLevel::Info, "scheduler", "Scheduler window started");
             eng->StartQueue();
         } else if (sched_dec.stop_queue) {
+            TryLog(LogLevel::Info, "scheduler", "Scheduler window ended");
             eng->StopQueue();
         }
         if (sched_dec.post_action != PostQueueAction::None && post_cb) {
+            TryLog(LogLevel::Info, "scheduler", "Post-queue action dispatched action={}",
+                   static_cast<int>(sched_dec.post_action));
             post_cb(sched_dec.post_action, post_cmd);
         }
         if (need_save) {

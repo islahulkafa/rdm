@@ -39,3 +39,10 @@ flowchart TD
 2. If the response includes `Accept-Ranges: bytes` (or `206 Partial Content`) and a known `Content-Length >= 2 MiB`, `SegmentTable` initializes `[0, total_size)`.
 3. Additional worker connections up to `max_connections` call `SegmentTable::AcquireOrSplit()`, stealing the upper half of the largest remaining in-flight range aligned to `64 KiB` whenever the split halves remain at least `1 MiB`.
 4. Redirects reuse `HttpConnectionPool` keep-alive connections across hosts; `ETag` and `Last-Modified` mismatches on resume invalidate stale `.part` state safely.
+
+## Desktop & Extension Features
+
+- **Batch Downloads (`batch_parser.hpp`, `BatchDialog`)**: Supports wildcard URL expansion (up to `1000` entries by default), batch text parsing with per-entry referer/cookies/filename, and URL export in `.txt` and `.ef2` formats (`Ctrl+B` in main window).
+- **Per-Download Properties (`PropertiesDialog`)**: Edit URL, referer, cookies, expected checksum, category, priority, speed limit, and max connections (`Alt+Enter` on a selected download; completed items open read-only).
+- **Queue Scheduler (`QueueScheduler`, `SchedulerDialog`)**: Time-windowed queue start/stop by day-of-week bitmask with configurable post-queue actions (`None`, `Sleep`, `Hibernate`, `Shutdown`, `RunCommand`).
+- **Browser Extension Popup (`extension/popup.html`, `extension/filters.js`)**: Shows native host and app connection status, toggles capture and per-host bypass, collects page links for download, and configures minimum size and allow/block extension filters.

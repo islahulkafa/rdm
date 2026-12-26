@@ -12,12 +12,16 @@
 #include <fstream>
 
 #include "base/json.hpp"
+#include "base/log.hpp"
 #include "base/utf.hpp"
 #include "engine/file_naming.hpp"
+#include "os/dpapi.hpp"
 
 namespace rdm {
 
 namespace {
+
+constexpr std::string_view kCookiePurpose{"rdm.download.cookies"};
 
 Result<void> WriteAtomic(const std::filesystem::path& path, std::string_view content) {
     std::error_code ec;
@@ -102,7 +106,11 @@ Result<void> SaveLibraryAtomic(const std::filesystem::path& path,
         o["speed_limit_bps"] = static_cast<std::int64_t>(r.speed_limit_bps);
         o["checksum"] = r.checksum;
         o["referer"] = r.referer;
-        o["cookies"] = r.cookies;
+        auto protected_cookies = ProtectSecretString(r.cookies, kCookiePurpose);
+        if (!protected_cookies) {
+            return std::unexpected(protected_cookies.error());
+        }
+        o["cookies"] = std::move(*protected_cookies);
         o["added_at"] = r.added_at_epoch_sec;
         o["completed_at"] = r.completed_at_epoch_sec;
         o["last_try"] = r.last_try_epoch_sec;
@@ -211,7 +219,12 @@ Result<std::vector<DownloadRecord>> LoadLibrary(const std::filesystem::path& pat
             r.referer = v->AsString();
         }
         if (const auto* v = el.Find("cookies"); v != nullptr && v->IsString()) {
-            r.cookies = v->AsString();
+            auto cookies = UnprotectSecretString(v->AsString(), kCookiePurpose);
+            if (cookies) {
+                r.cookies = std::move(*cookies);
+            } else {
+                TryLog(LogLevel::Warn, "library", "Saved download cookies could not be loaded");
+            }
         }
         if (const auto* v = el.Find("added_at"); v != nullptr && v->IsInt()) {
             r.added_at_epoch_sec = v->AsInt();

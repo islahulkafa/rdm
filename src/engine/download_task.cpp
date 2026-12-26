@@ -14,6 +14,7 @@
 #include <format>
 #include <thread>
 
+#include "base/log.hpp"
 #include "base/utf.hpp"
 #include "engine/file_naming.hpp"
 #include "engine/resume_file.hpp"
@@ -993,6 +994,7 @@ void DownloadTask::ScheduleRetry(std::optional<std::uint32_t> retry_after) {
         retry_timer_op_ = timer_op;
     }
     ctx_.ScheduleAfter(delay, timer_op.get());
+    TryLog(LogLevel::Info, "download", "Download retry scheduled delay_ms={}", delay.count());
 }
 
 void DownloadTask::ArmCheckpointTimer() {

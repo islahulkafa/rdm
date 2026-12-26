@@ -22,6 +22,13 @@ if(BUILD_TESTING)
         unit/test_ui_layout.cpp
         unit/test_ipc.cpp
         unit/test_native_messaging.cpp
+        unit/test_persistence.cpp
+        unit/test_log_redaction.cpp
+        unit/test_crash_handler.cpp
+        unit/test_batch_parser.cpp
+        unit/test_scheduler.cpp
+        unit/test_cookie_jar.cpp
+        unit/test_proxy.cpp
         support/test_server.cpp
     )
 

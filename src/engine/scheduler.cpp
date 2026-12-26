@@ -42,6 +42,7 @@ SchedulerDecision QueueScheduler::Evaluate(std::size_t active_count, std::size_t
     const bool in_window = IsInsideWindow(clock_->WallNow());
     if (in_window && !was_in_window_) {
         decision.start_queue = true;
+        had_work_in_window_ = false;
         post_action_fired_ = false;
     }
     if (!in_window && was_in_window_) {

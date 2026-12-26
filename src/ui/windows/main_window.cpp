@@ -9,6 +9,7 @@
 #include <cctype>
 #include <ctime>
 #include <format>
+#include <utility>
 #include <windows.h>
 
 namespace rdm {
@@ -16,6 +17,7 @@ namespace {
 
 constexpr float kMenuBarH = 24.0F;
 constexpr float kToolbarH = 66.0F;
+constexpr float kCrashBannerH = 32.0F;
 constexpr float kSearchBarH = 28.0F;
 constexpr float kSidebarHeaderH = 24.0F;
 constexpr float kTreeRowH = 22.0F;
@@ -384,7 +386,7 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                                                ui_state_.column_order)
                        .has_value()) {
             shape = CursorShape::SizeWE;
-        } else if (hovered_menu_bar_idx_.has_value() ||
+        } else if (hovered_menu_bar_idx_.has_value() || HitTestCrashAction(x, y).has_value() ||
                    (ui_state_.sidebar_visible && sidebar_close_rect_.contains(x, y)) ||
                    (search_bar_visible_ && search_close_rect_.contains(x, y))) {
             shape = CursorShape::Hand;
@@ -462,6 +464,10 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
 
         if (down) {
+            if (crash_focus_) {
+                crash_focus_.reset();
+                host_.RequestRedraw();
+            }
             if (menu_bar_rect_.contains(x, y)) {
                 for (std::size_t i = 0; i < menu_bar_items_.size(); ++i) {
                     if (menu_bar_items_[i].rect.contains(x, y)) {
@@ -493,6 +499,14 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                 }
                 context_menu_open_ = false;
                 active_menu_bar_idx_.reset();
+                host_.RequestRedraw();
+                return;
+            }
+
+            if (const auto action = HitTestCrashAction(x, y)) {
+                search_input_.Blur();
+                crash_focus_ = action;
+                crash_pressed_ = action;
                 host_.RequestRedraw();
                 return;
             }
@@ -606,6 +620,13 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
 
         // Mouse up
+        if (const auto pressed = std::exchange(crash_pressed_, std::nullopt)) {
+            if (HitTestCrashAction(x, y) == pressed) {
+                ActivateCrashAction(*pressed);
+            }
+            host_.RequestRedraw();
+            return;
+        }
         search_input_.mouse_selecting = false;
         resizing_sidebar_ = false;
         table_scroll_.EndScrollbarDrag();
@@ -638,6 +659,12 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                 DispatchToolbarAction(tb.id);
                 return;
             }
+        }
+    };
+    cb.on_capture_lost = [this] {
+        if (crash_pressed_) {
+            crash_pressed_.reset();
+            host_.RequestRedraw();
         }
     };
     cb.on_mouse_double_click = [this](MouseButton btn, float x, float y) {
@@ -706,12 +733,31 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
             return;
         }
         if (ctrl && (vk == 'F' || vk == 'f')) {
+            crash_focus_.reset();
             search_bar_visible_ = true;
             search_input_.Focus(true);
             cursor_visible_ = true;
             host_.Window().ResetCursorTimer(530);
             host_.RequestRedraw();
             return;
+        }
+        if (crash_notice_visible_ && !context_menu_open_ && !ctrl && !alt) {
+            if (vk == VK_TAB) {
+                search_input_.Blur();
+                if (!crash_focus_) {
+                    crash_focus_ = shift ? CrashAction::Dismiss : CrashAction::Open;
+                } else if (*crash_focus_ == (shift ? CrashAction::Dismiss : CrashAction::Open)) {
+                    crash_focus_ = shift ? CrashAction::Open : CrashAction::Dismiss;
+                } else {
+                    crash_focus_.reset();
+                }
+                host_.RequestRedraw();
+                return;
+            }
+            if (crash_focus_ && (vk == VK_RETURN || vk == VK_SPACE || vk == VK_ESCAPE)) {
+                ActivateCrashAction(vk == VK_ESCAPE ? CrashAction::Dismiss : *crash_focus_);
+                return;
+            }
         }
         if (search_bar_visible_ && search_input_.focused) {
             bool modified = false;
@@ -1087,7 +1133,17 @@ void MainWindow::Layout(float width, float height) {
         tx += btn_w + 2.0F;
     }
 
-    const float content_top = kMenuBarH + kToolbarH;
+    const float toolbar_bottom = toolbar_rect_.bottom();
+    crash_banner_rect_ = SkRect::MakeEmpty();
+    crash_open_rect_ = SkRect::MakeEmpty();
+    crash_dismiss_rect_ = SkRect::MakeEmpty();
+    if (crash_notice_visible_) {
+        crash_banner_rect_ = SkRect::MakeXYWH(0.0F, toolbar_bottom, width, kCrashBannerH);
+        crash_dismiss_rect_ = SkRect::MakeXYWH(width - 82.0F, toolbar_bottom + 4.0F, 74.0F, 24.0F);
+        crash_open_rect_ = SkRect::MakeXYWH(crash_dismiss_rect_.left() - 116.0F,
+                                          toolbar_bottom + 4.0F, 110.0F, 24.0F);
+    }
+    const float content_top = toolbar_bottom + (crash_notice_visible_ ? kCrashBannerH : 0.0F);
     const float content_bot = std::max(content_top + 48.0F, height - kStatusBarH);
     status_rect_ = SkRect::MakeLTRB(0.0F, height - kStatusBarH, width, height);
 
@@ -1158,6 +1214,33 @@ void MainWindow::Layout(float width, float height) {
 
     table_scroll_.SetBounds(static_cast<float>(filtered_rows_.size()) * kRowH,
                             table_body_rect_.height());
+}
+
+void MainWindow::SetCrashNotice(const std::optional<CrashNotice>& notice) {
+    crash_notice_visible_ = notice.has_value();
+    crash_focus_.reset();
+    crash_pressed_.reset();
+    host_.RequestRedraw();
+}
+
+std::optional<MainWindow::CrashAction> MainWindow::HitTestCrashAction(float x, float y) const noexcept {
+    if (crash_notice_visible_) {
+        if (crash_open_rect_.contains(x, y)) {
+            return CrashAction::Open;
+        }
+        if (crash_dismiss_rect_.contains(x, y)) {
+            return CrashAction::Dismiss;
+        }
+    }
+    return std::nullopt;
+}
+
+void MainWindow::ActivateCrashAction(CrashAction action) {
+    if (action == CrashAction::Dismiss) {
+        SetCrashNotice(std::nullopt);
+    } else if (actions_.on_open_crashes) {
+        actions_.on_open_crashes();
+    }
 }
 
 void MainWindow::DispatchToolbarAction(int id) {
@@ -1645,6 +1728,36 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
             DrawIdmToolbarButton(canvas, tb.rect, tb.icon, tb.label, fonts_.caption, palette_,
                                  ResolveTone(tb.tone), hov, false, tb.enabled);
         }
+    }
+
+    if (crash_notice_visible_) {
+        SkPaint paint;
+        paint.setColor(ToSkColor(palette_.bg_elevated));
+        canvas->drawRect(crash_banner_rect_, paint);
+        paint.setColor(ToSkColor(palette_.status_warning));
+        canvas->drawRect(SkRect::MakeXYWH(crash_banner_rect_.left(), crash_banner_rect_.top(),
+                                         3.0F, crash_banner_rect_.height()), paint);
+        const float text_end = crash_open_rect_.left() - 8.0F;
+        if (text_end > 12.0F) {
+            DrawTextBox(canvas, "Previous session crashed \xE2\x80\x94 diagnostics saved.",
+                        fonts_.ui, palette_.text_primary,
+                        SkRect::MakeLTRB(12.0F, crash_banner_rect_.top(), text_end,
+                                         crash_banner_rect_.bottom()), TextAlign::Left, true);
+        }
+        const auto draw_button = [&](CrashAction action, SkRect rect, std::string_view label) {
+            const bool hover = rect.contains(mouse_x_, mouse_y_);
+            const bool pressed = hover && crash_pressed_ == action;
+            DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !pressed, pressed,
+                              true);
+            if (crash_focus_ == action) {
+                SkPaint focus;
+                focus.setColor(ToSkColor(palette_.border_strong));
+                focus.setStyle(SkPaint::kStroke_Style);
+                canvas->drawRect(rect.makeInset(2.5F, 2.5F), focus);
+            }
+        };
+        draw_button(CrashAction::Open, crash_open_rect_, "Open Crashes");
+        draw_button(CrashAction::Dismiss, crash_dismiss_rect_, "Dismiss");
     }
 
     // Categories Sidebar Pane (Inset Frame + Header + Collapsible Tree)

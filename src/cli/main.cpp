@@ -1,19 +1,69 @@
 #include <charconv>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 
+#include "base/log.hpp"
 #include "base/version.hpp"
 #include "engine/download_task.hpp"
+#include "os/crash_handler.hpp"
 #include "os/dns.hpp"
 #include "os/iocp.hpp"
 #include "os/paths.hpp"
 
 namespace {
+
+class CliCrashSession {
+public:
+    CliCrashSession() noexcept {
+        try {
+            rdm::InstallCrashHandler(rdm::ResolveStateDirectory(), rdm::CoreVersion());
+            active_ = true;
+            rdm::GlobalLogger().SetSink([](const rdm::LogEntry&) noexcept {
+                try {
+                    static std::mutex snapshot_mutex;
+                    std::scoped_lock lock(snapshot_mutex);
+                    rdm::UpdateCrashLogSnapshot(rdm::GlobalLogger().RedactedTail());
+                } catch (...) {
+                    return; // Preserve the last published snapshot.
+                }
+            });
+            rdm::TryLog(rdm::LogLevel::Info, "cli", "Download session started");
+        } catch (...) {
+            return; // Diagnostics must not prevent a download.
+        }
+    }
+
+    ~CliCrashSession() {
+        if (!active_) {
+            return;
+        }
+        rdm::UninstallCrashHandler();
+        try {
+            rdm::GlobalLogger().SetSink({});
+        } catch (...) {
+            return; // Crash capture has already been disarmed.
+        }
+    }
+
+    CliCrashSession(const CliCrashSession&) = delete;
+    CliCrashSession& operator=(const CliCrashSession&) = delete;
+    CliCrashSession(CliCrashSession&&) = delete;
+    CliCrashSession& operator=(CliCrashSession&&) = delete;
+
+private:
+    bool active_{false};
+};
+
+void LogCliError(std::string_view operation, int code, int detail = 0) noexcept {
+    rdm::TryLog(rdm::LogLevel::Error, "cli", "{} (code {}, detail {})", operation, code, detail);
+}
 
 void PrintUsage() {
     std::cerr << "Usage:\n"
@@ -41,13 +91,14 @@ int main(int argc, char** argv) {
 
     rdm::DownloadConfig cfg;
     cfg.url = argv[2];
-    cfg.output_dir = std::filesystem::current_path();
     cfg.max_connections = 8;
+    bool use_current_directory = true;
 
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--out" && i + 1 < argc) {
             cfg.output_dir = std::filesystem::path(argv[++i]);
+            use_current_directory = false;
         } else if (arg == "--connections" && i + 1 < argc) {
             std::uint32_t n = 8;
             const std::string_view v = argv[++i];
@@ -74,8 +125,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    const CliCrashSession crash_session;
+    if (use_current_directory) {
+        std::error_code ec;
+        cfg.output_dir = std::filesystem::current_path(ec);
+        if (ec) {
+            LogCliError("Current directory unavailable", ec.value());
+            std::cerr << "Unable to resolve the current directory: " << ec.message() << "\n";
+            return 1;
+        }
+    }
+
     auto ctx_res = rdm::IoContext::Create();
     if (!ctx_res.has_value()) {
+        const auto& error = ctx_res.error();
+        LogCliError("I/O initialization failed", static_cast<int>(error.code), error.detail_code);
         std::cerr << ctx_res.error().ToString() << "\n";
         return 1;
     }

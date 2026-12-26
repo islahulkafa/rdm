@@ -7,7 +7,7 @@ High-performance native Windows HTTP/HTTPS download manager written in C++23 wit
 - **Asynchronous IOCP Core**: Overlapped Winsock TCP sockets, async DNS, `SCH_CREDENTIALS` Schannel TLS 1.2/1.3, and overlapped file I/O (`OverlappedFile`) in [`src/os/`](src/os).
 - **Dynamic Segmentation**: Work-stealing segment splitter (`SegmentTable`) divides largest remaining ranges at 64 KiB alignment (1 MiB minimum split, 1..32 connections per file).
 - **Crash-Safe Resume**: Preallocated `.part` payloads paired with CRC32-verified binary `.part.ctl` (`RDMC`) checkpoints, `ETag`/`If-Range` validation, and expired-URL replacement.
-- **Desktop & Browser Integration**: Skia/D3D12 main window + per-download progress windows with speed charts and segment maps, tray icon, clipboard monitor, user-SID-restricted named pipe IPC, `rdm_cli.exe`, and MV3 browser extension via `rdm_host.exe`.
+- **Desktop & Browser Integration**: Skia/D3D12 main window, per-download progress windows with speed charts and segment maps, batch download dialog (`Ctrl+B`) with wildcard expansion and URL export, per-download properties dialog (`Alt+Enter`), scheduler dialog with post-queue actions, tray icon, clipboard monitor, user-SID-restricted named pipe IPC, `rdm_cli.exe`, and MV3 browser extension with capture-filter popup via `rdm_host.exe`.
 
 ## Architecture
 
@@ -28,7 +28,7 @@ flowchart LR
 ### Prerequisites
 
 - Windows 10 or Windows 11 (x64)
-- LLVM/Clang 19+ (`clang++.exe` with Visual Studio 2022/2026 C++ STL & Windows SDK 10.0.26100+)
+- LLVM/Clang 23+ (`clang++.exe` with Visual Studio 2022 C++ STL & Windows SDK 10.0.26100+)
 - CMake 3.25+, Ninja, Python 3.10+ (for Skia GN bootstrap)
 
 ### Build and Run
@@ -90,6 +90,7 @@ ctest --test-dir build --output-on-failure
 
 ## Documentation
 
+- [Getting Started](docs/getting-started.md)
 - [Architecture](docs/architecture.md)
 - [Configuration](docs/configuration.md)
 - [CLI Reference](docs/cli-reference.md)

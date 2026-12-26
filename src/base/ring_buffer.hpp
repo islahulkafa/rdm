@@ -31,6 +31,16 @@ public:
     [[nodiscard]] std::size_t Size() const noexcept { return size_; }
     [[nodiscard]] std::size_t Capacity() const noexcept { return buffer_.size(); }
 
+    template <typename Visitor> void VisitNewestWhile(Visitor&& visit) const {
+        std::size_t index = head_;
+        for (std::size_t remaining = size_; remaining > 0; --remaining) {
+            index = index == 0 ? buffer_.size() - 1 : index - 1;
+            if (!visit(buffer_[index])) {
+                break;
+            }
+        }
+    }
+
     [[nodiscard]] std::vector<T> Snapshot() const {
         std::vector<T> out;
         out.reserve(size_);

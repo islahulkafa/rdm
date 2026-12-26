@@ -59,6 +59,7 @@ private:
     [[nodiscard]] bool InitEngineAndState(const AppStartupOptions& opts, bool load_state);
     void ShutdownAll() noexcept;
     void RefreshTheme();
+    void OpenCrashDirectory() const;
     [[nodiscard]] bool IsDarkThemeActive() const noexcept;
     [[nodiscard]] HWND DialogOwnerIfForeground() const noexcept;
 
@@ -70,6 +71,7 @@ private:
     void ExecutePostAction(PostQueueAction action, const std::string& command);
 
     bool portable_{false};
+    bool crash_reporting_active_{false};
     std::filesystem::path state_dir_;
     std::filesystem::path ui_state_path_;
 

@@ -1,5 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
-  <path d="M 4 3.2 L 12 8.6 L 20 3.2 V 5.3 L 12 10.7 L 4 5.3 Z" fill="#185AB5" />
-  <path d="M 4 6.5 L 12 11.9 L 20 6.5 V 8.75 L 12 14.15 L 4 8.75 Z" fill="#247CE0" />
-  <path d="M 4 10.05 L 12 15.45 L 20 10.05 V 15.4 L 12 20.8 L 4 15.4 Z" fill="#4EA8FF" />
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="rdm-grad" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4EA8FF" />
+      <stop offset="50%" stop-color="#247CE0" />
+      <stop offset="100%" stop-color="#185AB5" />
+    </linearGradient>
+  </defs>
+  <g transform="translate(5 5) scale(0.9)" fill="url(#rdm-grad)">
+    <path d="M 28 0 L 30 0 L 30 30 A 30 30 0 0 1 0 60 L 0 28 A 28 28 0 0 1 28 0 Z" />
+    <path d="M 42 0 L 100 0 L 100 28 A 42 42 0 0 0 58 70 L 58 100 L 0 100 L 0 72 A 42 42 0 0 0 42 30 Z" />
+    <path d="M 70 100 L 72 100 A 28 28 0 0 0 100 72 L 100 40 A 30 30 0 0 0 70 70 Z" />
+  </g>
 </svg>
