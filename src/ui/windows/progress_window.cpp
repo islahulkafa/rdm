@@ -2,6 +2,7 @@
 
 #include "base/utf.hpp"
 #include "ui/layout/widget_state.hpp"
+#include "ui/platform/windows_integration.hpp"
 #include "ui/widgets/segment_map.hpp"
 #include "ui/widgets/widgets.hpp"
 
@@ -62,6 +63,7 @@ bool ProgressWindow::Open(HWND owner, bool dark_title_bar, const DownloadItemSna
     item_ = initial;
     on_closed_ = std::move(on_closed);
     chart_.Clear();
+    action_feedback_ = {};
     last_paint_ = std::chrono::steady_clock::now();
 
     engine_.SubscribeDetail(id_, true);
@@ -69,6 +71,13 @@ bool ProgressWindow::Open(HWND owner, bool dark_title_bar, const DownloadItemSna
 
     host_.SetClearColor(palette_.bg_surface);
     Win32Callbacks cb;
+    cb.on_cursor_tick = [this] {
+        if (!action_feedback_.empty() && std::chrono::steady_clock::now() >= action_feedback_until_) {
+            action_feedback_ = {};
+            host_.Window().ResetCursorTimer(0);
+            host_.RequestRedraw();
+        }
+    };
     cb.on_mouse_leave = [this] {
         mouse_x_ = -1.0F;
         mouse_y_ = -1.0F;
@@ -202,6 +211,23 @@ void ProgressWindow::Activate(ProgressControl control) {
         layout_.expanded = !layout_.expanded;
         host_.Window().ResizeClient(ProgressLayout::kWidth, layout_.Height());
         break;
+    case OpenFolder: {
+        const auto dir = item_.final_path.empty() ? item_.save_dir : item_.final_path.parent_path();
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec) || !ShellOpenFile(dir)) {
+            action_feedback_ = "Folder unavailable";
+            action_feedback_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            host_.Window().ResetCursorTimer(2000);
+        }
+        break;
+    }
+    case CopyUrl:
+        action_feedback_ = Win32Window::SetClipboardText(host_.Window().Hwnd(), item_.url)
+                               ? "Copied"
+                               : "Could not copy URL";
+        action_feedback_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        host_.Window().ResetCursorTimer(2000);
+        break;
     case Toggle: {
         const bool resume = item_.state == TaskState::Paused || item_.state == TaskState::Failed;
         const auto result = resume ? engine_.Resume(id_) : engine_.Pause(id_);
@@ -293,6 +319,11 @@ void ProgressWindow::DrawButton(SkCanvas* canvas, ProgressControl control,
     if (keyboard_focus_ && enabled && focus_ == control) {
         DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
     }
+    if (control == ProgressControl::OpenFolder || control == ProgressControl::CopyUrl) {
+        DrawIcon(canvas, control == ProgressControl::OpenFolder ? IconId::Folder : IconId::Copy,
+                 SkRect::MakeXYWH(rect.left() + 6, rect.top() + 6, 16, 16),
+                 enabled ? palette_.text_primary : palette_.text_muted);
+    }
     if (control == ProgressControl::Details) {
         DrawTextBox(canvas, "Details", fonts_.ui, palette_.text_primary,
                     SkRect::MakeXYWH(rect.left() + 12, rect.top(), 48, rect.height()));
@@ -334,11 +365,22 @@ void ProgressWindow::RenderOffscreen(SkCanvas* canvas, float width, float height
     DrawSummary(canvas, width);
     DrawClassicDialogFooter(canvas, width, ProgressLayout::kCompact, palette_, {}, nullptr);
     DrawButton(canvas, Details, {});
+    DrawButton(canvas, OpenFolder, {});
+    DrawButton(canvas, CopyUrl, {});
     DrawButton(canvas, Toggle, layout_.confirming_cancel ? "Yes, cancel" : ProgressToggleLabel(item_.state));
     DrawButton(canvas, Cancel, layout_.confirming_cancel ? "Keep" : "Cancel");
     DrawButton(canvas, Hide, "Hide");
     if (layout_.expanded && height > ProgressLayout::kCompact) {
         DrawDetails(canvas, width);
+    }
+    const auto action = keyboard_focus_ ? focus_ : layout_.HitTest(mouse_x_, mouse_y_);
+    if (!action_feedback_.empty()) {
+        const auto anchor = action_feedback_ == "Folder unavailable" ? OpenFolder : CopyUrl;
+        DrawTooltip(canvas, ToSkRect(ProgressLayout::Bounds(anchor)), width, height,
+                    action_feedback_, fonts_.ui, palette_);
+    } else if ((action == OpenFolder || action == CopyUrl) && layout_.Enabled(action, item_)) {
+        DrawTooltip(canvas, ToSkRect(ProgressLayout::Bounds(action)), width, height,
+                    action == OpenFolder ? "Open Folder" : "Copy URL", fonts_.ui, palette_);
     }
 }
 

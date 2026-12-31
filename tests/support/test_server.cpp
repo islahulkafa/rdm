@@ -835,6 +835,19 @@ void TestServer::HandleClient(std::uintptr_t sock_raw) {
             break;
         }
 
+        const bool missing = std::ranges::any_of(route->required_headers, [&](const auto& entry) {
+            const auto it = req.headers.find(entry.first);
+            return it == req.headers.end() || it->second != entry.second;
+        });
+        if (missing || std::ranges::any_of(route->forbidden_headers, [&](const auto& name) {
+                return req.headers.contains(name);
+            })) {
+            const std::string resp =
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            channel->SendAll(std::as_bytes(std::span{resp.data(), resp.size()}));
+            break;
+        }
+
         if (route->latency_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(route->latency_ms));
         }
@@ -932,6 +945,11 @@ void TestServer::HandleClient(std::uintptr_t sock_raw) {
                         (!route->etag.empty() && ifr->second == route->etag) ||
                         (!route->last_modified.empty() && ifr->second == route->last_modified);
                 }
+            }
+            if (route->require_if_match_instead_of_if_range && range_it->second != "bytes=0-") {
+                const auto match = req.headers.find("If-Match");
+                if_range_ok = !req.headers.contains("If-Range") && match != req.headers.end() &&
+                              match->second == route->etag;
             }
             if (if_range_ok) {
                 if (!ParseSingleRange(range_it->second, total_size, send_begin, send_end)) {

@@ -1,20 +1,24 @@
+#include "base/json.hpp"
 #include "engine/engine.hpp"
 #include "engine/library_store.hpp"
 #include "engine/settings.hpp"
 #include "os/dpapi.hpp"
+#include "support/test_server.hpp"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 namespace rdm {
 namespace {
 
-class SecretPersistenceTest : public testing::Test {
+class SecretPersistenceTest : public ::testing::Test {
 protected:
     void SetUp() override {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -81,7 +85,129 @@ TEST_F(SecretPersistenceTest, RoundTripsNonsecretSettingsAlongsideProtectedPassw
     EXPECT_EQ(loaded->scheduler.post_action, PostQueueAction::Sleep);
     EXPECT_TRUE(loaded->clipboard_monitor);
     EXPECT_EQ(loaded->CategorizeFilename("file.abc"), "Custom");
+    ASSERT_EQ(loaded->categories.size(), 2U);
+    EXPECT_EQ(loaded->categories.front().name, "General");
+    EXPECT_EQ(loaded->categories.back().name, "Custom");
+    EXPECT_EQ(loaded->SaveDirForCategory("General"), dir_ / "General");
     EXPECT_EQ(loaded->SaveDirForCategory("Custom"), dir_ / "Custom");
+}
+
+TEST_F(SecretPersistenceTest, QueueReorderingSurvivesRestartAndControlsDispatch) {
+    auto settings = AppSettings::Defaults(dir_);
+    settings.max_concurrent_downloads = 1;
+    ASSERT_TRUE(SaveSettingsAtomic(dir_ / "settings.json", settings));
+
+    testing::TestServer server;
+    ASSERT_TRUE(server.Start());
+    testing::RouteConfig route;
+    route.body_size = 1024;
+    route.latency_ms = 1000;
+    server.SetRoute("/payload", route);
+    const EngineOptions opts{.default_download_dir = dir_};
+    auto engine = Engine::Create(dir_, opts);
+    ASSERT_TRUE(engine);
+    AddDownloadRequest request;
+    request.url = server.UrlFor("/payload");
+    request.start_immediately = false;
+    const auto first = (*engine)->AddDownload(request);
+    const auto second = (*engine)->AddDownload(request);
+    const auto third = (*engine)->AddDownload(request);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(third);
+    ASSERT_TRUE((*engine)->MoveQueuedUp(*third));
+    ASSERT_TRUE((*engine)->MoveQueuedToFront(*second));
+    ASSERT_TRUE((*engine)->MoveQueuedToBottom(*first));
+    (*engine)->Stop();
+
+    auto reopened = Engine::Create(dir_, opts);
+    ASSERT_TRUE(reopened);
+    (*reopened)->StartQueue();
+    ASSERT_TRUE((*reopened)->GetDownloadRecord(*first));
+    ASSERT_TRUE((*reopened)->GetDownloadRecord(*second));
+    ASSERT_TRUE((*reopened)->GetDownloadRecord(*third));
+    EXPECT_EQ((*reopened)->GetDownloadRecord(*first)->state, TaskState::Queued);
+    EXPECT_NE((*reopened)->GetDownloadRecord(*second)->state, TaskState::Queued);
+    EXPECT_EQ((*reopened)->GetDownloadRecord(*third)->state, TaskState::Queued);
+}
+
+TEST_F(SecretPersistenceTest, LegacyLibraryRestoresQueueInIdOrder) {
+    testing::TestServer server;
+    ASSERT_TRUE(server.Start());
+    testing::RouteConfig route;
+    route.body_size = 1024;
+    route.latency_ms = 1000;
+    server.SetRoute("/payload", route);
+    const auto url = server.UrlFor("/payload");
+    std::ofstream(dir_ / "downloads.json") << R"({"version":1,"items":[{"id":9,"url":")" << url
+                                           << R"("},{"id":3,"url":")" << url
+                                           << R"("},{"id":0,"url":")" << url << R"("}]})";
+    auto settings = AppSettings::Defaults(dir_);
+    settings.max_concurrent_downloads = 1;
+    ASSERT_TRUE(SaveSettingsAtomic(dir_ / "settings.json", settings));
+    auto engine = Engine::Create(dir_, {.default_download_dir = dir_});
+    ASSERT_TRUE(engine);
+    (*engine)->StartQueue();
+    ASSERT_TRUE((*engine)->GetDownloadRecord(3));
+    ASSERT_TRUE((*engine)->GetDownloadRecord(9));
+    EXPECT_NE((*engine)->GetDownloadRecord(3)->state, TaskState::Queued);
+    EXPECT_EQ((*engine)->GetDownloadRecord(9)->state, TaskState::Queued);
+}
+
+TEST_F(SecretPersistenceTest, LibraryRoundTripsQueueOrderAlongsideRecords) {
+    const auto path = dir_ / "downloads.json";
+    DownloadRecord first;
+    first.id = 1;
+    first.cookies = "sid=fixture-cookie";
+    DownloadRecord second;
+    second.id = 2;
+    const std::array<DownloadId, 3> order{2, 0, 1};
+    ASSERT_TRUE(SaveLibraryAtomic(path, {first, second}, order));
+    const auto saved = JsonValue::Parse(Read(path));
+    ASSERT_TRUE(saved);
+    const auto* version = saved->Find("version");
+    ASSERT_NE(version, nullptr);
+    EXPECT_EQ(version->AsInt(), 1);
+    const auto* saved_order = saved->Find("queue_order");
+    ASSERT_NE(saved_order, nullptr);
+    ASSERT_TRUE(saved_order->IsArray());
+    EXPECT_EQ(saved_order->AsArray().size(), 2U);
+    const auto loaded = LoadLibraryWithQueue(path);
+    ASSERT_TRUE(loaded);
+    ASSERT_EQ(loaded->records.size(), 2U);
+    EXPECT_EQ(loaded->records.front().id, 1U);
+    EXPECT_EQ(loaded->records.front().cookies, "sid=fixture-cookie");
+    EXPECT_EQ(loaded->queue_order, (std::vector<DownloadId>{2, 1}));
+}
+
+TEST_F(SecretPersistenceTest, SkipsBadQueueEntriesAndAppendsUnlistedQueuedRecordsById) {
+    const auto path = dir_ / "downloads.json";
+    std::ofstream(path)
+        << R"({"version":1,"queue_order":[6,6,0,-1,2.0,"4",true,null,{},999,5],)"
+        << R"("items":[{"id":7},{"id":6},{"id":5,"state":3},{"id":4},{"id":2},{"id":0}]})";
+    const auto edited = LoadLibraryWithQueue(path);
+    ASSERT_TRUE(edited);
+    EXPECT_EQ(edited->queue_order, (std::vector<DownloadId>{6, 999, 5}));
+
+    auto engine = Engine::Create(dir_, {.default_download_dir = dir_});
+    ASSERT_TRUE(engine);
+    (*engine)->Stop();
+
+    const auto normalized = LoadLibraryWithQueue(path);
+    ASSERT_TRUE(normalized);
+    EXPECT_EQ(normalized->queue_order, (std::vector<DownloadId>{6, 2, 4, 7}));
+    const auto paused = (*engine)->GetDownloadRecord(5);
+    ASSERT_TRUE(paused);
+    EXPECT_EQ(paused->state, TaskState::Paused);
+}
+
+TEST_F(SecretPersistenceTest, RetainsBrowserUserAgentAcrossLibraryRewrite) {
+    const auto path = dir_ / "downloads.json";
+    std::ofstream(path) << R"({"items":[{"id":7,"user_agent":"Browser/1"}]})";
+    const auto records = LoadLibrary(path);
+    ASSERT_TRUE(records);
+    ASSERT_TRUE(SaveLibraryAtomic(path, *records));
+    EXPECT_TRUE(Read(path).contains("Browser/1"));
 }
 
 TEST_F(SecretPersistenceTest, MigratesLegacyDownloadCookiesOnSave) {
@@ -92,6 +218,7 @@ TEST_F(SecretPersistenceTest, MigratesLegacyDownloadCookiesOnSave) {
     ASSERT_TRUE(legacy);
     ASSERT_EQ(legacy->size(), 1U);
     EXPECT_EQ(legacy->front().cookies, "sid=fixture-cookie");
+    EXPECT_TRUE(legacy->front().user_agent.empty());
     ASSERT_TRUE(SaveLibraryAtomic(path, *legacy));
     const auto stored = Read(path);
     EXPECT_TRUE(stored.contains("dpapi:v1:"));

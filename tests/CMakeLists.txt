@@ -20,6 +20,8 @@ if(BUILD_TESTING)
         unit/test_tls_schannel.cpp
         unit/test_engine_management.cpp
         unit/test_ui_layout.cpp
+        unit/test_category_rules.cpp
+        unit/test_checksum.cpp
         unit/test_ipc.cpp
         unit/test_native_messaging.cpp
         unit/test_persistence.cpp

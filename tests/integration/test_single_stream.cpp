@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "engine/download_task.hpp"
+#include "engine/engine.hpp"
+#include "engine/resume_file.hpp"
 #include "os/dns.hpp"
 #include "os/iocp.hpp"
 #include "support/test_server.hpp"
@@ -23,6 +25,86 @@ std::vector<std::byte> ReadWholeFile(const std::filesystem::path& p) {
 }
 
 } // namespace
+
+TEST(SingleStreamIntegrationTest, RefreshAfterReloadValidatesEvenWhenOnlyCookiesChange) {
+    rdm::testing::TestServer server;
+    rdm::testing::RouteConfig route;
+    route.body_size = 4096;
+    server.SetRoute("/account", route);
+    ASSERT_TRUE(server.Start());
+    const auto dir = std::filesystem::temp_directory_path() / "rdm_reload_refresh";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    rdm::DownloadRecord rec;
+    rec.id = 1;
+    rec.url = server.UrlFor("/account");
+    rec.state = rdm::TaskState::Paused;
+    rec.save_dir = dir;
+    rec.part_path = dir / "file.part";
+    rec.downloaded_bytes = 4;
+    std::ofstream(rec.part_path, std::ios::binary) << std::string(route.body_size, 'a');
+    rdm::ResumeState saved;
+    saved.original_url = rec.url;
+    saved.has_total_size = true;
+    saved.total_size = route.body_size;
+    saved.durable.Insert(0, 4);
+    ASSERT_TRUE(rdm::SaveResumeFileAtomic(dir / "file.part.ctl", saved));
+    ASSERT_TRUE(rdm::SaveLibraryAtomic(dir / "downloads.json", {rec}));
+    std::promise<rdm::Result<std::filesystem::path>> done;
+    auto created = rdm::Engine::Create(dir);
+    ASSERT_TRUE(created);
+    auto& engine = **created;
+    engine.SetCompletionCallback([&](auto, auto result) { done.set_value(std::move(result)); });
+    ASSERT_TRUE(engine.RefreshDownloadAddress(1, rec.url, {}, "k=new", "Browser/1"));
+    ASSERT_TRUE(engine.Resume(1));
+    auto result = done.get_future().get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, rdm::ErrorCode::ResourceChanged);
+    EXPECT_EQ(server.RequestCount("/account"), 0U);
+    EXPECT_EQ(engine.GetDownloadRecord(1)->downloaded_bytes, 4U);
+    EXPECT_TRUE(std::filesystem::exists(rec.part_path));
+    engine.Stop();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(SingleStreamIntegrationTest, BrowserHeadersReachProbeAndQueuedTransfer) {
+    rdm::testing::TestServer server;
+    rdm::testing::RouteConfig route;
+    route.body_size = 8192;
+    route.required_headers = {{"referer", "https://example.test/"},
+                              {"cookie", "k=v"},
+                              {"user-agent", "Browser/1"}};
+    server.SetRoute("/protected.bin", route);
+    ASSERT_TRUE(server.Start());
+    const auto dir = std::filesystem::temp_directory_path() / "rdm_test_browser_headers";
+    std::filesystem::remove_all(dir);
+    std::promise<rdm::Result<rdm::ProbeResult>> probe;
+    std::promise<rdm::Result<std::filesystem::path>> done;
+    auto created = rdm::Engine::Create(dir);
+    ASSERT_TRUE(created);
+    auto& engine = **created;
+    rdm::AddDownloadRequest request;
+    request.url = server.UrlFor("/protected.bin");
+    request.referer = "https://example.test/";
+    request.cookies = "k=v";
+    request.user_agent = "Browser/1";
+    request.save_dir = dir;
+    request.start_immediately = false;
+    engine.ProbeUrl(request.url, {}, [&](auto result) { probe.set_value(std::move(result)); },
+                    request.referer, request.cookies, request.user_agent);
+    auto head = probe.get_future().get();
+    ASSERT_TRUE(head) << head.error().ToString();
+    EXPECT_EQ(head->total_size, route.body_size);
+    engine.SetCompletionCallback([&](auto, auto result) { done.set_value(std::move(result)); });
+    const auto id = engine.AddDownload(std::move(request));
+    ASSERT_TRUE(id);
+    engine.StartQueue();
+    auto file = done.get_future().get();
+    ASSERT_TRUE(file) << file.error().ToString();
+    EXPECT_EQ(std::filesystem::file_size(*file), route.body_size);
+    engine.Stop();
+    std::filesystem::remove_all(dir);
+}
 
 TEST(SingleStreamIntegrationTest, DownloadsHttpHttpsRedirectsChunkedAndNoRange) {
     auto ctx = rdm::IoContext::Create(2).value();

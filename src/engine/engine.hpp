@@ -46,6 +46,7 @@ struct AddDownloadRequest {
     std::string checksum;
     std::string referer;
     std::string cookies;
+    std::string user_agent;
     std::string username;
     std::string password;
     std::vector<std::pair<std::string, std::string>> extra_headers;
@@ -90,10 +91,16 @@ public:
     [[nodiscard]] Result<void> Cancel(DownloadId id, bool delete_files = false);
     [[nodiscard]] Result<void> Remove(DownloadId id, bool delete_files = false);
     [[nodiscard]] Result<void> RefreshUrl(DownloadId id, std::string new_url);
+    [[nodiscard]] Result<void> RefreshDownloadAddress(DownloadId id, std::string new_url,
+                                                     std::string referer, std::string cookies,
+                                                     std::string user_agent);
     [[nodiscard]] Result<void> UpdateDownloadProperties(DownloadId id,
                                                         DownloadPropertiesPatch patch);
     [[nodiscard]] Result<void> SetDownloadPriority(DownloadId id, DownloadPriority priority);
     [[nodiscard]] Result<void> MoveQueuedToFront(DownloadId id);
+    [[nodiscard]] Result<void> MoveQueuedUp(DownloadId id);
+    [[nodiscard]] Result<void> MoveQueuedDown(DownloadId id);
+    [[nodiscard]] Result<void> MoveQueuedToBottom(DownloadId id);
     [[nodiscard]] Result<void> SetDownloadSpeedLimit(DownloadId id, std::uint64_t bps);
     [[nodiscard]] Result<void> SetDownloadMaxConnections(DownloadId id, std::uint32_t conns);
     [[nodiscard]] std::optional<DownloadRecord> GetDownloadRecord(DownloadId id) const;
@@ -101,10 +108,13 @@ public:
     void PauseAll();
     void StartQueue();
     void StopQueue();
+    // Counts failed downloads requeued, including those still waiting to start.
+    [[nodiscard]] std::size_t RetryAllFailed();
     void DeleteCompleted();
 
     void SubscribeDetail(DownloadId id, bool subscribe);
-    void ProbeUrl(std::string url, TlsConfig tls, std::function<void(Result<ProbeResult>)> cb);
+    void ProbeUrl(std::string url, TlsConfig tls, std::function<void(Result<ProbeResult>)> cb,
+                  std::string referer = {}, std::string cookies = {}, std::string user_agent = {});
 
     [[nodiscard]] AppSettings Settings() const;
     [[nodiscard]] Result<void> UpdateSettings(AppSettings next);
@@ -113,6 +123,12 @@ public:
     void Stop() noexcept;
 
 private:
+    struct PendingLaunch {
+        DownloadId id{0};
+        std::shared_ptr<DownloadTask> task;
+        std::uint64_t epoch{0};
+    };
+
     struct ManagedItem {
         DownloadRecord record;
         std::shared_ptr<DownloadTask> task;
@@ -122,16 +138,23 @@ private:
         std::string password;
         std::vector<std::pair<std::string, std::string>> extra_headers;
         bool null_sink{false};
+        bool refresh_pending{false};
+        std::size_t stops_in_flight{0};
     };
 
     Engine(std::filesystem::path state_dir, std::unique_ptr<IoContext> io,
            std::size_t buffer_pool_bytes, AppSettings settings);
 
-    void PumpQueueLocked(std::vector<std::pair<DownloadId, std::shared_ptr<DownloadTask>>>& to_start);
-    void LaunchItemTask(DownloadId id, const std::shared_ptr<DownloadTask>& task);
-    void OnTaskDone(DownloadId id, Result<std::filesystem::path> res);
+    using QueueMove = bool (DownloadQueue::*)(DownloadId) noexcept;
+    [[nodiscard]] Result<void> MoveQueued(DownloadId id, QueueMove move);
+    void DispatchQueue();
+    void PumpQueueLocked(std::vector<PendingLaunch>& to_start);
+    void LaunchItemTask(const PendingLaunch& launch);
+    void OnTaskDone(DownloadId id, const std::shared_ptr<DownloadTask>& source,
+                    std::uint64_t epoch, Result<std::filesystem::path> res);
     void RebuildSnapshot(bool force_notify);
     void ArmPeriodicTick();
+    void RestoreLibrary(LoadedLibrary library);
     void SaveLibraryNow();
 
     std::filesystem::path state_dir_;

@@ -85,6 +85,21 @@ Result<void> WriteTextFileAtomic(const std::filesystem::path& path, std::string_
 
 } // namespace
 
+bool CategoryNamesEqual(std::string_view left, std::string_view right) {
+    if (left == right) {
+        return true;
+    }
+    if (left.empty() || right.empty()) {
+        return false;
+    }
+    const auto left_wide = Utf8ToWide(left);
+    const auto right_wide = Utf8ToWide(right);
+    return left_wide && right_wide &&
+           CompareStringOrdinal(left_wide->data(), static_cast<int>(left_wide->size()),
+                                right_wide->data(), static_cast<int>(right_wide->size()), TRUE) ==
+               CSTR_EQUAL;
+}
+
 AppSettings AppSettings::Defaults(const std::filesystem::path& base_download_dir) {
     AppSettings s;
     s.default_save_dir = base_download_dir;
@@ -128,7 +143,7 @@ std::string AppSettings::CategorizeFilename(std::string_view filename) const {
 
 std::filesystem::path AppSettings::SaveDirForCategory(std::string_view category) const {
     for (const auto& cat : categories) {
-        if (cat.name == category && !cat.save_dir.empty()) {
+        if (CategoryNamesEqual(cat.name, category) && !cat.save_dir.empty()) {
             return cat.save_dir;
         }
     }
@@ -321,6 +336,13 @@ Result<AppSettings> LoadSettings(const std::filesystem::path& path,
             }
         }
         if (!custom.empty()) {
+            if (std::ranges::none_of(custom, [](const CategoryRule& rule) {
+                    return CategoryNamesEqual(rule.name, "General");
+                })) {
+                custom.insert(custom.begin(), CategoryRule{.name = "General",
+                                                           .save_dir = out.default_save_dir / "General",
+                                                           .extensions = {},});
+            }
             out.categories = std::move(custom);
         }
     }

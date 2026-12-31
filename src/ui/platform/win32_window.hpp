@@ -101,6 +101,7 @@ public:
     void PostWake() noexcept;
     void ScheduleHoverTimer(std::uint32_t delay_ms) noexcept;
     void CancelHoverTimer() noexcept;
+    // A zero interval stops the timer.
     void ResetCursorTimer(std::uint32_t interval_ms) noexcept;
     void SetAnimationActive(bool active) noexcept;
     [[nodiscard]] static bool SystemAnimationsEnabled() noexcept;
@@ -124,7 +125,7 @@ public:
 
     [[nodiscard]] bool SetClipboardWatcherEnabled(bool enabled) noexcept;
     [[nodiscard]] static std::string GetClipboardText(HWND owner);
-    static void SetClipboardText(HWND owner, std::string_view utf8);
+    static bool SetClipboardText(HWND owner, std::string_view utf8);
 
     [[nodiscard]] static std::optional<std::filesystem::path>
     BrowseFolderDialog(HWND owner, const wchar_t* title = L"Select Download Folder");

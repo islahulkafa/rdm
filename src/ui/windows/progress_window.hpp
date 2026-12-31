@@ -57,6 +57,8 @@ private:
     ProgressControl pressed_{ProgressControl::None};
     ProgressControl focus_{ProgressControl::None};
     bool keyboard_focus_{false};
+    std::string_view action_feedback_;
+    std::chrono::steady_clock::time_point action_feedback_until_{};
     float mouse_x_{-1.0F};
     float mouse_y_{-1.0F};
 };

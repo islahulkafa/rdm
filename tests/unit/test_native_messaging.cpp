@@ -35,6 +35,8 @@ TEST(NativeMessagingTest, RejectsInvalidLengthsAndPayloads) {
     EXPECT_FALSE(rdm::ParseNativeHostRequest("{bad").has_value());
     EXPECT_FALSE(rdm::ParseNativeHostRequest(R"({"url":"ftp://example.com/a"})").has_value());
     EXPECT_FALSE(rdm::ParseNativeHostRequest(R"({})").has_value());
+    EXPECT_FALSE(rdm::ParseNativeHostRequest(
+        R"({"url":"https://example.com","user_agent":"bad\nX: injected"})"));
 }
 
 TEST(NativeMessagingTest, BuildsValidChromeAndFirefoxManifests) {
@@ -71,7 +73,7 @@ TEST(NativeMessagingTest, BridgesNativeMessageStreamToNamedPipeServer) {
     std::stringstream req_buf;
     ASSERT_TRUE(rdm::WriteNativeMessage(
                     req_buf,
-                    R"({"url":"https://cdn.example.com/setup.exe","filename":"setup.exe","referer":"https://example.com/dl","cookies":"sid=abc"})")
+                    R"({"url":"https://cdn.example.com/setup.exe","filename":"setup.exe","referer":"https://example.com/dl","cookies":"sid=abc","user_agent":"Browser/1"})")
                     .has_value());
 
     std::stringstream resp_buf;
@@ -84,6 +86,8 @@ TEST(NativeMessagingTest, BridgesNativeMessageStreamToNamedPipeServer) {
     EXPECT_EQ(got.filename, "setup.exe");
     EXPECT_EQ(got.referer, "https://example.com/dl");
     EXPECT_EQ(got.cookies, "sid=abc");
+    EXPECT_EQ(got.user_agent, "Browser/1");
+    EXPECT_TRUE(got.browser_capture);
 
     const auto reply = rdm::ReadNativeMessage(resp_buf);
     ASSERT_TRUE(reply.has_value());

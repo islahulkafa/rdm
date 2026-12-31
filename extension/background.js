@@ -1,4 +1,6 @@
-importScripts("filters.js");
+if (typeof importScripts === "function") {
+  importScripts("filters.js");
+}
 
 const HOST_NAME = "com.rdm.host";
 const STORAGE_KEY = "rdm_extension_settings";
@@ -57,6 +59,14 @@ async function collectCookies(url) {
 }
 
 async function sendToRdm(payload) {
+  if (typeof browser !== "undefined") {
+    try {
+      const response = await api.runtime.sendNativeMessage(HOST_NAME, payload);
+      return response || { ok: false, error: "empty reply" };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  }
   return new Promise((resolve) => {
     try {
       api.runtime.sendNativeMessage(HOST_NAME, payload, (response) => {
@@ -126,11 +136,17 @@ async function collectAndSendPageLinks(tab) {
   }
 }
 
-function setupMenus() {
+async function setupMenus() {
   if (!api.contextMenus) {
     return;
   }
-  api.contextMenus.removeAll(() => {
+  try {
+    if (typeof browser !== "undefined") {
+      await api.contextMenus.removeAll();
+    } else {
+      // Chromium before 123 only supports the callback form.
+      await new Promise(resolve => api.contextMenus.removeAll(resolve));
+    }
     api.contextMenus.create({
       id: "rdm-download-link",
       title: "Download with Rapid Download Manager",
@@ -141,11 +157,13 @@ function setupMenus() {
       title: "Download all links with Rapid Download Manager",
       contexts: ["page"]
     });
-  });
+  } catch (err) {
+    console.error("RDM context menu setup failed:", err);
+  }
 }
 
 api.runtime.onInstalled.addListener(async () => {
-  setupMenus();
+  await setupMenus();
   const s = await loadSettings();
   await syncBadge(s.enabled);
 });
@@ -169,6 +187,7 @@ if (api.contextMenus) {
       url: info.linkUrl,
       referer: info.pageUrl || "",
       cookies,
+      user_agent: navigator.userAgent || "",
       auto_start: false
     });
     if (!resp || !resp.ok) {
@@ -177,8 +196,9 @@ if (api.contextMenus) {
   });
 }
 
-if (api.downloads && api.downloads.onCreated) {
-  api.downloads.onCreated.addListener(async (item) => {
+async function interceptDownload(item, suggest) {
+  let paused = false;
+  try {
     if (!item || item.byExtensionId || item.state !== "in_progress") {
       return;
     }
@@ -187,36 +207,50 @@ if (api.downloads && api.downloads.onCreated) {
       return;
     }
     const targetUrl = item.finalUrl || item.url;
-    try {
+    // Filename determination already holds the download until suggest() runs.
+    if (!suggest) {
       await api.downloads.pause(item.id);
-    } catch {
-      // Ignore if download completed before pause ran.
+      paused = true;
     }
     const cookies = await collectCookies(targetUrl);
-    const filename = item.filename ? item.filename.split(/[\\/]/).pop() : "";
+    const filename = Filters.basename(item.filename);
     const resp = await sendToRdm({
       url: targetUrl,
       filename,
       referer: item.referrer || "",
       cookies,
+      user_agent: navigator.userAgent || "",
       auto_start: false
     });
-    if (resp && resp.ok) {
-      try {
-        await api.downloads.cancel(item.id);
-        await api.downloads.erase({ id: item.id });
-      } catch {
-        // Ignore if download already finished or removed.
-      }
-    } else {
-      console.error("RDM capture failed, resuming browser download:", resp ? resp.error : "unknown");
+    if (!resp.ok) {
+      console.error("RDM capture failed:", resp.error);
+      return;
+    }
+    await api.downloads.cancel(item.id);
+    paused = false;
+    await api.downloads.erase({ id: item.id });
+  } catch {
+    // The download may already have finished or been removed.
+  } finally {
+    if (suggest) {
+      suggest();
+    } else if (paused) {
       try {
         await api.downloads.resume(item.id);
       } catch {
         // Ignore if download cannot be resumed.
       }
     }
+  }
+}
+
+if (api.downloads?.onDeterminingFilename) {
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    void interceptDownload(item, suggest);
+    return true;
   });
+} else if (api.downloads?.onCreated) {
+  api.downloads.onCreated.addListener(item => interceptDownload(item));
 }
 
 api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

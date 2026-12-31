@@ -89,6 +89,7 @@ add_library(rdm_core STATIC
     engine/batch_parser.cpp
     engine/buffer_pool.cpp
     engine/disk_writer.cpp
+    engine/checksum.cpp
     engine/download_task.cpp
     engine/engine.cpp
     engine/library_store.cpp
@@ -241,6 +242,8 @@ if(WIN32 AND RDM_HAS_SKIA)
         ui/windows/add_url_dialog.cpp
         ui/windows/app.cpp
         ui/windows/batch_dialog.cpp
+        ui/windows/category_dialog.cpp
+        ui/windows/checksum_dialog.cpp
         ui/windows/download_complete_dialog.cpp
         ui/windows/main_window.cpp
         ui/windows/progress_window.cpp

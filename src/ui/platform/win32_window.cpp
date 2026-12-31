@@ -558,7 +558,9 @@ void Win32Window::CancelHoverTimer() noexcept {
 void Win32Window::ResetCursorTimer(std::uint32_t interval_ms) noexcept {
     if (hwnd_ != nullptr) {
         KillTimer(hwnd_, kCursorTimerId);
-        SetTimer(hwnd_, kCursorTimerId, interval_ms, nullptr);
+        if (interval_ms != 0) {
+            SetTimer(hwnd_, kCursorTimerId, interval_ms, nullptr);
+        }
     }
 }
 
@@ -661,10 +663,13 @@ void Win32Window::RestorePlacementState(const WindowPlacementState& state) noexc
         const LONG y = std::clamp(target.top, mi.rcWork.top, mi.rcWork.bottom - h);
         target = RECT{x, y, x + w, y + h};
     }
+    const bool keep_hidden = minimized_ || (IsWindowVisible(hwnd_) == FALSE);
     SetWindowPos(hwnd_, nullptr, target.left, target.top, target.right - target.left,
                  target.bottom - target.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    restore_maximized_ = state.maximized && minimized_;
-    if (state.maximized && !minimized_) {
+    restore_maximized_ = state.maximized && keep_hidden;
+    if (keep_hidden) {
+        minimized_ = true;
+    } else if (state.maximized) {
         ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
     }
 }
@@ -866,30 +871,27 @@ std::string Win32Window::GetClipboardText(HWND owner) {
     return out;
 }
 
-void Win32Window::SetClipboardText(HWND owner, std::string_view utf8) {
-    if (!OpenClipboard(owner)) {
-        return;
+bool Win32Window::SetClipboardText(HWND owner, std::string_view utf8) {
+    const auto wide = Utf8ToWide(utf8);
+    if (!wide || OpenClipboard(owner) == FALSE) {
+        return false;
     }
-    EmptyClipboard();
-    const auto wide_res = Utf8ToWide(utf8);
-    if (!wide_res) {
-        CloseClipboard();
-        return;
-    }
-    const std::wstring& wide = *wide_res;
-    const std::size_t bytes = (wide.size() + 1U) * sizeof(wchar_t);
+    const std::size_t bytes = (wide->size() + 1U) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool copied = false;
     if (mem != nullptr) {
         void* dst = GlobalLock(mem);
         if (dst != nullptr) {
-            std::memcpy(dst, wide.c_str(), bytes);
+            std::memcpy(dst, wide->c_str(), bytes);
             GlobalUnlock(mem);
-            SetClipboardData(CF_UNICODETEXT, mem);
-        } else {
+            copied = EmptyClipboard() != FALSE && SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+        }
+        if (!copied) {
             GlobalFree(mem);
         }
     }
     CloseClipboard();
+    return copied;
 }
 
 LRESULT CALLBACK Win32Window::WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -912,7 +914,8 @@ LRESULT Win32Window::HandleMessage(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
     case WM_SIZE: {
         client_width_ = static_cast<int>(LOWORD(lparam));
         client_height_ = static_cast<int>(HIWORD(lparam));
-        minimized_ = (wparam == SIZE_MINIMIZED) || client_width_ == 0 || client_height_ == 0;
+        minimized_ = (IsWindowVisible(hwnd) == FALSE) || (wparam == SIZE_MINIMIZED) ||
+                     client_width_ == 0 || client_height_ == 0;
         if (is_main_window_) {
             (void)GetPlacementState();
         }

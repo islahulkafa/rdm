@@ -18,14 +18,17 @@ namespace rdm {
 class PropertiesDialog {
 public:
     using DoneCallback = std::function<void()>;
+    using VerifyCallback = std::function<void(DownloadId)>;
 
     PropertiesDialog(GpuContext& gpu, Engine& engine, const UiFonts& fonts,
                      const ThemePalette& palette) noexcept
         : engine_(engine), fonts_(fonts), palette_(palette), host_(gpu) {}
 
-    bool Open(HWND owner, bool dark_title_bar, DownloadId id, DoneCallback on_done = {});
+    bool Open(HWND owner, bool dark_title_bar, DownloadId id, DoneCallback on_done = {},
+              VerifyCallback on_verify = {});
     void Close() noexcept;
-    [[nodiscard]] bool IsOpen() const noexcept { return host_.Window().Hwnd() != nullptr; }
+    [[nodiscard]] HWND Hwnd() const noexcept { return host_.Window().Hwnd(); }
+    [[nodiscard]] bool IsOpen() const noexcept { return Hwnd() != nullptr; }
 
     void UpdatePalette(const ThemePalette& palette, bool dark_title_bar) noexcept;
     void RenderOffscreen(SkCanvas* canvas, float width, float height);
@@ -36,11 +39,12 @@ private:
     void SelectDropdownOption(std::size_t index);
     void Activate(PropField field);
     void Key(std::uint32_t key, bool ctrl, bool shift);
+    void Enter();
     void MouseDown(float x, float y, bool shift);
     void MouseUp(float x, float y);
     void EditKey(TextInputState& input, std::uint32_t key, bool ctrl, bool shift);
     void CycleFocus(bool shift);
-    void DrawSingleField(SkCanvas* canvas, PropField id, SkRect rect, const char* label);
+    void DrawSingleField(SkCanvas* canvas, PropField id, SkRect rect);
     void DrawFields(SkCanvas* canvas);
     [[nodiscard]] bool Enabled(PropField field) const noexcept;
     [[nodiscard]] bool Visible(PropField field) const noexcept;
@@ -52,6 +56,7 @@ private:
     ThemePalette palette_;
     SkiaWindowHost host_;
     DoneCallback on_done_;
+    VerifyCallback on_verify_;
 
     PropertiesForm form_{DownloadRecord{}, AppSettings{}};
     PropField focus_{PropField::Url};

@@ -24,6 +24,8 @@ struct PipeCommand {
     std::string filename;
     std::string referer;
     std::string cookies;
+    std::string user_agent;
+    bool browser_capture{false};
     std::string category;
     std::string save_dir;
     std::string batch_text;

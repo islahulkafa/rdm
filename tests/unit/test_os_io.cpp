@@ -8,12 +8,14 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <shlobj.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -247,6 +249,58 @@ TEST(DnsTest, ResolvesLocalhostAndCachesResult) {
     EXPECT_FALSE(r2->empty());
 
     ctx->Stop();
+}
+
+TEST(PathsTest, DiskSpaceCreditsExistingAllocationAtTheBoundary) {
+    EXPECT_TRUE(rdm::ValidateDiskSpace(100, 30, 70));
+    EXPECT_TRUE(rdm::ValidateDiskSpace(100, 120, 0));
+    const auto insufficient = rdm::ValidateDiskSpace(100, 30, 69);
+    ASSERT_FALSE(insufficient);
+    EXPECT_EQ(insufficient.error().code, rdm::ErrorCode::DiskFull);
+}
+
+TEST(PathsTest, DiskSpaceComparisonDoesNotOverflow) {
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_TRUE(rdm::ValidateDiskSpace(kMax, kMax - 1, kMax));
+    EXPECT_TRUE(rdm::ValidateDiskSpace(kMax, 1, kMax - 1));
+    const auto insufficient = rdm::ValidateDiskSpace(kMax, 1, kMax - 2);
+    ASSERT_FALSE(insufficient);
+    EXPECT_EQ(insufficient.error().code, rdm::ErrorCode::DiskFull);
+}
+
+TEST(PathsTest, SparsePartDoesNotCreditItsLogicalSize) {
+    auto ctx = rdm::IoContext::Create(2).value();
+    const auto dir = std::filesystem::temp_directory_path() / "rdm_test_sparse_allocation";
+    const auto path = dir / "sparse.part";
+    std::filesystem::remove_all(dir);
+    auto opened = rdm::OverlappedFile::OpenForWrite(*ctx, path);
+    ASSERT_TRUE(opened);
+    auto file = std::move(*opened);
+    constexpr std::uint64_t kFileSize = 1024ULL * 1024ULL;
+    ASSERT_TRUE(file->Preallocate(kFileSize));
+    file->Close();
+    ASSERT_EQ(std::filesystem::file_size(path), kFileSize);
+    const auto attrs = GetFileAttributesW(path.c_str());
+    const auto allocated = rdm::AllocatedBytesOnDisk(path);
+    std::filesystem::remove_all(dir);
+    ctx->Stop();
+    ASSERT_NE(attrs, INVALID_FILE_ATTRIBUTES);
+    if ((attrs & FILE_ATTRIBUTE_SPARSE_FILE) == 0) {
+        GTEST_SKIP() << "Temporary volume does not support sparse files";
+    }
+    EXPECT_EQ(allocated, 0U);
+}
+
+TEST(PathsTest, DefaultDownloadDirectoryUsesWindowsDownloads) {
+    if (rdm::IsPortableMode()) {
+        GTEST_SKIP() << "Portable mode uses its own download directory";
+    }
+    PWSTR raw = nullptr;
+    const auto result = SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &raw);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(raw, CoTaskMemFree);
+    ASSERT_TRUE(SUCCEEDED(result));
+    ASSERT_NE(folder.get(), nullptr);
+    EXPECT_EQ(rdm::DefaultDownloadDirectory(), std::filesystem::path(folder.get()));
 }
 
 TEST(PathsTest, QueriesDiskSpaceForTempDirectory) {

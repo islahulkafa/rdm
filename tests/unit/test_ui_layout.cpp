@@ -47,7 +47,7 @@ TEST(ProgressLayoutTest, ExpansionPreservesActions) {
     const rdm::ProgressLayout compact{};
     const rdm::ProgressLayout expanded{.expanded = true};
     EXPECT_LT(compact.Height(), expanded.Height());
-    for (const auto action : {Details, Toggle, Cancel, Hide}) {
+    for (const auto action : {Details, OpenFolder, CopyUrl, Toggle, Cancel, Hide}) {
         const auto button = compact.Bounds(action);
         EXPECT_EQ(button.y, expanded.Bounds(action).y);
         EXPECT_EQ(compact.HitTest(button.x + 1, button.y + 1), action);
@@ -75,6 +75,14 @@ TEST(ProgressLayoutTest, KeyboardSkipsUnavailableActions) {
     EXPECT_EQ(layout.Next(Details, item, true), Hide);
     item.state = rdm::TaskState::Completed;
     EXPECT_EQ(layout.Next(Details, item, false), Hide);
+    item.url = "https://example.test/archive.zip";
+    item.save_dir = L"C:\\Downloads";
+    EXPECT_EQ(layout.Next(Details, item, false), OpenFolder);
+    EXPECT_EQ(layout.Next(OpenFolder, item, false), CopyUrl);
+    EXPECT_EQ(layout.Next(CopyUrl, item, false), Hide);
+    layout.confirming_cancel = true;
+    EXPECT_FALSE(layout.Enabled(OpenFolder, item));
+    EXPECT_FALSE(layout.Enabled(CopyUrl, item));
     item.state = rdm::TaskState::Failed;
     EXPECT_EQ(rdm::ProgressToggleLabel(item.state), "Retry");
     item.state = rdm::TaskState::Paused;
@@ -200,6 +208,18 @@ TEST(DownloadCompleteTest, ExtractsFolderAndCyclesEnabledControls) {
     // Without a valid path, file actions are skipped cleanly
     EXPECT_EQ(rdm::NextCompleteControl(UrlInput, false), Close);
     EXPECT_EQ(rdm::PrevCompleteControl(Close, false), UrlInput);
+}
+
+TEST(PropertiesFormTest, PreservesCategoryRemovedFromSettings) {
+    rdm::DownloadRecord record;
+    record.category = "Former Category";
+    record.url = "https://example.test/file";
+    rdm::PropertiesForm form(record, rdm::AppSettings::Defaults(L"C:\\Downloads"));
+    EXPECT_FALSE(form.Changed());
+    form.connections.SetText("4");
+    const auto patch = form.BuildPatch();
+    ASSERT_TRUE(patch);
+    EXPECT_EQ(patch->category, record.category);
 }
 
 TEST(PropertiesFormTest, ValidatesUrlLimitsAndCompletedReadOnlyState) {

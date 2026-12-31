@@ -48,6 +48,8 @@ Run a CLI download or launch the desktop UI:
 ./build-release/src/rdm.exe
 ```
 
+For browser integration, see the [extension setup instructions](docs/configuration.md#browser-extension-popup-filters).
+
 ## Repository Layout
 
 ```text

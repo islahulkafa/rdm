@@ -21,6 +21,8 @@ enum class PostQueueAction : std::uint8_t {
     RunCommand = 4
 };
 
+[[nodiscard]] bool CategoryNamesEqual(std::string_view left, std::string_view right);
+
 struct CategoryRule {
     std::string name;
     std::filesystem::path save_dir;

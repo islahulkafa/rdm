@@ -17,7 +17,7 @@ namespace {
 
 constexpr float kMenuBarH = 24.0F;
 constexpr float kToolbarH = 66.0F;
-constexpr float kCrashBannerH = 32.0F;
+constexpr float kNoticeBannerH = 32.0F;
 constexpr float kSearchBarH = 28.0F;
 constexpr float kSidebarHeaderH = 24.0F;
 constexpr float kTreeRowH = 22.0F;
@@ -70,6 +70,13 @@ constexpr std::uint32_t kCtxSpeed1M = 131;
 constexpr std::uint32_t kCtxSpeed2M = 132;
 constexpr std::uint32_t kCtxSpeed5M = 133;
 constexpr std::uint32_t kCtxSpeed10M = 134;
+constexpr std::uint32_t kCtxRefreshAddress = 135;
+constexpr std::uint32_t kCtxMoveQueueUp = 136;
+constexpr std::uint32_t kCtxMoveQueueDown = 137;
+constexpr std::uint32_t kCtxMoveQueueBottom = 138;
+constexpr std::uint32_t kCtxVerifyChecksum = 139;
+constexpr std::uint32_t kCtxRetryAllFailed = 140;
+constexpr std::uint32_t kCtxQueueOrder = 141;
 
 constexpr std::array<const char*, kTableColumnCount> kColumnHeaders{
     "File Name", "Q", "Size", "Status", "Time left", "Transfer rate", "Last Try Date", "Save to"};
@@ -464,8 +471,8 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
 
         if (down) {
-            if (crash_focus_) {
-                crash_focus_.reset();
+            if (notice_focus_) {
+                notice_focus_.reset();
                 host_.RequestRedraw();
             }
             if (menu_bar_rect_.contains(x, y)) {
@@ -503,10 +510,9 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
                 return;
             }
 
-            if (const auto action = HitTestCrashAction(x, y)) {
+            if (const auto action = HitTestNoticeAction(x, y)) {
                 search_input_.Blur();
-                crash_focus_ = action;
-                crash_pressed_ = action;
+                notice_pressed_ = action;
                 host_.RequestRedraw();
                 return;
             }
@@ -620,9 +626,9 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
 
         // Mouse up
-        if (const auto pressed = std::exchange(crash_pressed_, std::nullopt)) {
-            if (HitTestCrashAction(x, y) == pressed) {
-                ActivateCrashAction(*pressed);
+        if (const auto pressed = std::exchange(notice_pressed_, std::nullopt)) {
+            if (HitTestNoticeAction(x, y) == pressed) {
+                ActivateNoticeAction(*pressed);
             }
             host_.RequestRedraw();
             return;
@@ -662,8 +668,8 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         }
     };
     cb.on_capture_lost = [this] {
-        if (crash_pressed_) {
-            crash_pressed_.reset();
+        if (notice_pressed_) {
+            notice_pressed_.reset();
             host_.RequestRedraw();
         }
     };
@@ -709,10 +715,8 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
         if (!down) {
             return;
         }
-        if (vk == VK_ESCAPE && context_menu_open_) {
-            context_menu_open_ = false;
-            active_menu_bar_idx_.reset();
-            host_.RequestRedraw();
+        if (context_menu_open_) {
+            HandleContextMenuKey(vk);
             return;
         }
         if (ctrl && (vk == 'N' || vk == 'n')) {
@@ -733,7 +737,7 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
             return;
         }
         if (ctrl && (vk == 'F' || vk == 'f')) {
-            crash_focus_.reset();
+            notice_focus_.reset();
             search_bar_visible_ = true;
             search_input_.Focus(true);
             cursor_visible_ = true;
@@ -741,21 +745,16 @@ bool MainWindow::Create(bool start_hidden, bool dark_title_bar) {
             host_.RequestRedraw();
             return;
         }
-        if (crash_notice_visible_ && !context_menu_open_ && !ctrl && !alt) {
+        if ((crash_notice_visible_ || refresh_filename_) && !context_menu_open_ && !ctrl && !alt) {
             if (vk == VK_TAB) {
                 search_input_.Blur();
-                if (!crash_focus_) {
-                    crash_focus_ = shift ? CrashAction::Dismiss : CrashAction::Open;
-                } else if (*crash_focus_ == (shift ? CrashAction::Dismiss : CrashAction::Open)) {
-                    crash_focus_ = shift ? CrashAction::Open : CrashAction::Dismiss;
-                } else {
-                    crash_focus_.reset();
-                }
+                CycleNoticeFocus(shift);
                 host_.RequestRedraw();
                 return;
             }
-            if (crash_focus_ && (vk == VK_RETURN || vk == VK_SPACE || vk == VK_ESCAPE)) {
-                ActivateCrashAction(vk == VK_ESCAPE ? CrashAction::Dismiss : *crash_focus_);
+            if (notice_focus_ && (vk == VK_RETURN || vk == VK_SPACE || vk == VK_ESCAPE)) {
+                const bool dismiss = vk == VK_ESCAPE && *notice_focus_ != NoticeAction::CancelRefresh;
+                ActivateNoticeAction(dismiss ? NoticeAction::Dismiss : *notice_focus_);
                 return;
             }
         }
@@ -1089,6 +1088,15 @@ void MainWindow::RebuildFilteredRows() {
         return;
     }
 
+    if (!active_category_.empty()) {
+        const auto settings = engine_.Settings();
+        if (std::ranges::none_of(settings.categories, [this](const CategoryRule& rule) {
+                return rule.name == active_category_;
+            })) {
+            active_filter_ = SidebarFilterKind::All;
+            active_category_.clear();
+        }
+    }
     const std::string q = LowerAscii(search_input_.text);
     for (const auto& it : snapshot_->items) {
         bool match_filter = true;
@@ -1264,12 +1272,19 @@ void MainWindow::Layout(float width, float height) {
     crash_open_rect_ = SkRect::MakeEmpty();
     crash_dismiss_rect_ = SkRect::MakeEmpty();
     if (crash_notice_visible_) {
-        crash_banner_rect_ = SkRect::MakeXYWH(0.0F, toolbar_bottom, width, kCrashBannerH);
+        crash_banner_rect_ = SkRect::MakeXYWH(0.0F, toolbar_bottom, width, kNoticeBannerH);
         crash_dismiss_rect_ = SkRect::MakeXYWH(width - 82.0F, toolbar_bottom + 4.0F, 74.0F, 24.0F);
         crash_open_rect_ = SkRect::MakeXYWH(crash_dismiss_rect_.left() - 116.0F,
                                           toolbar_bottom + 4.0F, 110.0F, 24.0F);
     }
-    const float content_top = toolbar_bottom + (crash_notice_visible_ ? kCrashBannerH : 0.0F);
+    float content_top = toolbar_bottom + (crash_notice_visible_ ? kNoticeBannerH : 0.0F);
+    refresh_banner_rect_ = SkRect::MakeEmpty();
+    refresh_cancel_rect_ = SkRect::MakeEmpty();
+    if (refresh_filename_) {
+        refresh_banner_rect_ = SkRect::MakeXYWH(0.0F, content_top, width, kNoticeBannerH);
+        refresh_cancel_rect_ = SkRect::MakeXYWH(width - 82.0F, content_top + 4.0F, 74.0F, 24.0F);
+        content_top += kNoticeBannerH;
+    }
     const float content_bot = std::max(content_top + 48.0F, height - kStatusBarH);
     status_rect_ = SkRect::MakeLTRB(0.0F, height - kStatusBarH, width, height);
 
@@ -1344,25 +1359,55 @@ void MainWindow::Layout(float width, float height) {
 
 void MainWindow::SetCrashNotice(const std::optional<CrashNotice>& notice) {
     crash_notice_visible_ = notice.has_value();
-    crash_focus_.reset();
-    crash_pressed_.reset();
+    notice_focus_.reset();
+    notice_pressed_.reset();
     host_.RequestRedraw();
 }
 
-std::optional<MainWindow::CrashAction> MainWindow::HitTestCrashAction(float x, float y) const noexcept {
+void MainWindow::SetRefreshNotice(std::optional<std::string> filename) {
+    refresh_filename_ = std::move(filename);
+    notice_focus_.reset();
+    notice_pressed_.reset();
+    host_.RequestRedraw();
+}
+
+void MainWindow::CycleNoticeFocus(bool reverse) {
+    std::array<std::optional<NoticeAction>, 4> order{};
+    std::size_t count = 1;
+    if (crash_notice_visible_) {
+        order.at(count++) = NoticeAction::Open;
+        order.at(count++) = NoticeAction::Dismiss;
+    }
+    if (refresh_filename_) {
+        order.at(count++) = NoticeAction::CancelRefresh;
+    }
+    const auto current = std::ranges::find(order, notice_focus_);
+    const auto index = static_cast<std::size_t>(current - order.begin());
+    notice_focus_ = order.at((index + (reverse ? count - 1 : 1)) % count);
+}
+
+std::optional<MainWindow::NoticeAction>
+MainWindow::HitTestNoticeAction(float x, float y) const noexcept {
+    if (refresh_filename_ && refresh_cancel_rect_.contains(x, y)) {
+        return NoticeAction::CancelRefresh;
+    }
     if (crash_notice_visible_) {
         if (crash_open_rect_.contains(x, y)) {
-            return CrashAction::Open;
+            return NoticeAction::Open;
         }
         if (crash_dismiss_rect_.contains(x, y)) {
-            return CrashAction::Dismiss;
+            return NoticeAction::Dismiss;
         }
     }
     return std::nullopt;
 }
 
-void MainWindow::ActivateCrashAction(CrashAction action) {
-    if (action == CrashAction::Dismiss) {
+void MainWindow::ActivateNoticeAction(NoticeAction action) {
+    if (action == NoticeAction::CancelRefresh) {
+        if (actions_.on_cancel_refresh_address) {
+            actions_.on_cancel_refresh_address();
+        }
+    } else if (action == NoticeAction::Dismiss) {
         SetCrashNotice(std::nullopt);
     } else if (actions_.on_open_crashes) {
         actions_.on_open_crashes();
@@ -1455,6 +1500,8 @@ void MainWindow::OpenMenuBarDropdown(std::size_t menu_idx) {
             {"Resume", IconId::CircleDown, kCtxResume, false, false, false, false, {}, {}},
             {"Stop", IconId::CircleStop, kCtxPause, false, false, false, false, {}, {}},
             {"Stop All", IconId::StopHand, kCtxStopAll, false, false, false, false, {}, {}},
+            {"Retry All Failed", IconId::Refresh, kCtxRetryAllFailed, false, false, false, false,
+             {}, {}},
             {"", std::nullopt, 0, true, false, false, false, {}, {}},
             {"Delete Completed", IconId::TrashCheck, kCtxDeleteCompleted, false, false, false,
              false, {}, {}},
@@ -1494,6 +1541,7 @@ void MainWindow::OpenMenuBarDropdown(std::size_t menu_idx) {
     LayoutContextMenu(context_menu_items_, context_menu_rect_, anchor.left(), kMenuBarH,
                       host_.LogicalWidth(), host_.LogicalHeight(), fonts_.ui, 190.0F);
     active_menu_bar_idx_ = menu_idx;
+    context_menu_focus_.reset();
     context_menu_open_ = true;
 }
 
@@ -1551,6 +1599,7 @@ void MainWindow::OpenSpeedLimiterMenu(float x, float y) {
     LayoutContextMenu(context_menu_items_, context_menu_rect_, x, y - 210.0F, host_.LogicalWidth(),
                       host_.LogicalHeight(), fonts_.ui, 180.0F);
     active_menu_bar_idx_.reset();
+    context_menu_focus_.reset();
     context_menu_open_ = true;
     host_.RequestRedraw();
 }
@@ -1586,15 +1635,73 @@ void MainWindow::OpenContextMenuAt(float x, float y) {
          prio == DownloadPriority::Normal, {}, {}},
         {"Priority: Low", std::nullopt, kCtxPriorityLow, false, false, true,
          prio == DownloadPriority::Low, {}, {}},
-        {"Move to Top of Queue", IconId::ArrowUp, kCtxMoveQueueTop, false, false, false, false, {},
-         {}},
         {"", std::nullopt, 0, true, false, false, false, {}, {}},
         {"Remove...", IconId::Trash, kCtxRemove, false, true, false, false, {}, {}},
     };
+    if (sel.size() == 1 && first != nullptr && first->state == TaskState::Queued) {
+        context_menu_items_.insert(context_menu_items_.end() - 2,
+                                   ContextMenuItem{"Queue Order...", IconId::ArrowUpDown,
+                                                   kCtxQueueOrder, false, false, false, false,
+                                                   {}, {}});
+    }
+    if (sel.size() == 1 && first != nullptr && first->state == TaskState::Completed &&
+        !first->final_path.empty()) {
+        context_menu_items_.insert(context_menu_items_.begin() + 4,
+                                   ContextMenuItem{"Verify Checksum...", IconId::Shield,
+                                                   kCtxVerifyChecksum, false, false, false, false,
+                                                   {}, {}});
+    }
+    if (sel.size() == 1 && first != nullptr && first->state != TaskState::Completed) {
+        const auto copy_url = std::ranges::find(context_menu_items_, kCtxCopyUrl,
+                                                 &ContextMenuItem::command_id);
+        context_menu_items_.insert(copy_url,
+                                   ContextMenuItem{"Refresh Download Address", std::nullopt,
+                                                   kCtxRefreshAddress, false, false, false, false,
+                                                   {}, {}});
+    }
     LayoutContextMenu(context_menu_items_, context_menu_rect_, x, y, host_.LogicalWidth(),
                       host_.LogicalHeight(), fonts_.ui);
     active_menu_bar_idx_.reset();
+    context_menu_focus_.reset();
     context_menu_open_ = true;
+    host_.RequestRedraw();
+}
+
+void MainWindow::OpenQueueOrderMenu() {
+    const auto x = context_menu_rect_.left();
+    const auto y = context_menu_rect_.top();
+    context_menu_items_ = {
+        {"Move Up", IconId::ArrowUp, kCtxMoveQueueUp, false, false, false, false, {}, {}},
+        {"Move Down", IconId::ArrowDown, kCtxMoveQueueDown, false, false, false, false, {}, {}},
+        {"Move to Top", std::nullopt, kCtxMoveQueueTop, false, false, false, false, {}, {}},
+        {"Move to Bottom", std::nullopt, kCtxMoveQueueBottom, false, false, false, false, {}, {}},
+    };
+    LayoutContextMenu(context_menu_items_, context_menu_rect_, x, y, host_.LogicalWidth(),
+                      host_.LogicalHeight(), fonts_.ui);
+    context_menu_focus_ = 0;
+    context_menu_open_ = true;
+}
+
+void MainWindow::HandleContextMenuKey(std::uint32_t key) {
+    if (key == VK_UP || key == VK_DOWN) {
+        const auto count = context_menu_items_.size();
+        auto index = context_menu_focus_.value_or(key == VK_UP ? 0 : count - 1);
+        for (std::size_t visited = 0; visited < count; ++visited) {
+            index = (index + (key == VK_UP ? count - 1 : 1)) % count;
+            if (!context_menu_items_.at(index).is_separator) {
+                context_menu_focus_ = index;
+                break;
+            }
+        }
+    } else if (key == VK_ESCAPE) {
+        context_menu_open_ = false;
+        active_menu_bar_idx_.reset();
+    } else if ((key == VK_RETURN || key == VK_SPACE) && context_menu_focus_) {
+        const auto command = context_menu_items_.at(*context_menu_focus_).command_id;
+        context_menu_open_ = false;
+        active_menu_bar_idx_.reset();
+        HandleContextMenuCommand(command);
+    }
     host_.RequestRedraw();
 }
 
@@ -1628,6 +1735,12 @@ void MainWindow::HandleContextMenuCommand(std::uint32_t cmd) {
             actions_.on_export_urls(sel);
         }
         break;
+    case kCtxRefreshAddress:
+        if (sel.size() == 1 && first != nullptr && first->state != TaskState::Completed &&
+            actions_.on_refresh_address) {
+            actions_.on_refresh_address(first->id);
+        }
+        break;
     case kCtxProperties:
         if (first != nullptr && actions_.on_open_properties) {
             actions_.on_open_properties(first->id);
@@ -1648,10 +1761,33 @@ void MainWindow::HandleContextMenuCommand(std::uint32_t cmd) {
             (void)engine_.SetDownloadPriority(did, DownloadPriority::Low);
         }
         break;
-    case kCtxMoveQueueTop:
-        if (first != nullptr) {
-            (void)engine_.MoveQueuedToFront(first->id);
+    case kCtxQueueOrder:
+        if (sel.size() == 1 && first != nullptr && first->state == TaskState::Queued) {
+            OpenQueueOrderMenu();
         }
+        break;
+    case kCtxMoveQueueTop:
+    case kCtxMoveQueueUp:
+    case kCtxMoveQueueDown:
+    case kCtxMoveQueueBottom:
+        if (sel.size() == 1 && first != nullptr && first->state == TaskState::Queued) {
+            switch (cmd) {
+            case kCtxMoveQueueTop: (void)engine_.MoveQueuedToFront(first->id); break;
+            case kCtxMoveQueueUp: (void)engine_.MoveQueuedUp(first->id); break;
+            case kCtxMoveQueueDown: (void)engine_.MoveQueuedDown(first->id); break;
+            case kCtxMoveQueueBottom: (void)engine_.MoveQueuedToBottom(first->id); break;
+            default: break;
+            }
+        }
+        break;
+    case kCtxVerifyChecksum:
+        if (sel.size() == 1 && first != nullptr && first->state == TaskState::Completed &&
+            actions_.on_verify_checksum) {
+            actions_.on_verify_checksum(first->id);
+        }
+        break;
+    case kCtxRetryAllFailed:
+        (void)engine_.RetryAllFailed();
         break;
     case kCtxSpeedToggle: {
         const std::uint64_t cur = engine_.Settings().global_speed_limit_bps;
@@ -1858,31 +1994,37 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
         }
     }
 
-    if (crash_notice_visible_) {
+    const auto draw_notice = [&](SkRect rect, float text_end, ColorRgba accent,
+                                 std::string_view text) {
         SkPaint paint;
         paint.setColor(ToSkColor(palette_.bg_elevated));
-        canvas->drawRect(crash_banner_rect_, paint);
-        paint.setColor(ToSkColor(palette_.status_warning));
-        canvas->drawRect(SkRect::MakeXYWH(crash_banner_rect_.left(), crash_banner_rect_.top(),
-                                         3.0F, crash_banner_rect_.height()), paint);
-        const float text_end = crash_open_rect_.left() - 8.0F;
+        canvas->drawRect(rect, paint);
+        paint.setColor(ToSkColor(accent));
+        canvas->drawRect(SkRect::MakeXYWH(rect.left(), rect.top(), 3.0F, rect.height()), paint);
         if (text_end > 12.0F) {
-            DrawTextBox(canvas, "Previous session crashed \xE2\x80\x94 diagnostics saved.",
-                        fonts_.ui, palette_.text_primary,
-                        SkRect::MakeLTRB(12.0F, crash_banner_rect_.top(), text_end,
-                                         crash_banner_rect_.bottom()), TextAlign::Left, true);
+            DrawTextBox(canvas, text, fonts_.ui, palette_.text_primary,
+                        SkRect::MakeLTRB(12.0F, rect.top(), text_end, rect.bottom()),
+                        TextAlign::Left, true);
         }
-        const auto draw_button = [&](CrashAction action, SkRect rect, std::string_view label) {
-            const bool hover = rect.contains(mouse_x_, mouse_y_);
-            const bool pressed = hover && crash_pressed_ == action;
-            DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !pressed, pressed,
-                              true);
-            if (crash_focus_ == action) {
-                DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
-            }
-        };
-        draw_button(CrashAction::Open, crash_open_rect_, "Open Crashes");
-        draw_button(CrashAction::Dismiss, crash_dismiss_rect_, "Dismiss");
+    };
+    const auto draw_button = [&](NoticeAction action, SkRect rect, std::string_view label) {
+        const bool hover = rect.contains(mouse_x_, mouse_y_);
+        const bool pressed = hover && notice_pressed_ == action;
+        DrawToolbarButton(canvas, rect, label, fonts_.ui, palette_, hover && !pressed, pressed, true);
+        if (notice_focus_ == action) {
+            DrawFocusRing(canvas, rect, palette_, 2.5F, 2.0F);
+        }
+    };
+    if (crash_notice_visible_) {
+        draw_notice(crash_banner_rect_, crash_open_rect_.left() - 8.0F, palette_.status_warning,
+                    "Previous session crashed \xE2\x80\x94 diagnostics saved.");
+        draw_button(NoticeAction::Open, crash_open_rect_, "Open Crashes");
+        draw_button(NoticeAction::Dismiss, crash_dismiss_rect_, "Dismiss");
+    }
+    if (refresh_filename_) {
+        draw_notice(refresh_banner_rect_, refresh_cancel_rect_.left() - 8.0F, palette_.accent_primary,
+                    "Download again in your browser to refresh the address for " + *refresh_filename_);
+        draw_button(NoticeAction::CancelRefresh, refresh_cancel_rect_, "Cancel");
     }
 
     // Categories Sidebar Pane (Inset Frame + Header + Collapsible Tree)
@@ -2294,6 +2436,10 @@ void MainWindow::RenderOffscreen(SkCanvas* canvas, float width, float height) {
     if (context_menu_open_) {
         DrawContextMenu(canvas, context_menu_rect_, context_menu_items_, mouse_x_, mouse_y_,
                         fonts_.ui, palette_, 1.0F);
+        if (context_menu_focus_) {
+            DrawFocusRing(canvas, context_menu_items_.at(*context_menu_focus_).rect.makeInset(2, 2),
+                          palette_);
+        }
     }
 
     if (hovered_toolbar_id_.has_value() && !context_menu_open_ &&

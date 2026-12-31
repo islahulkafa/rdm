@@ -27,6 +27,7 @@ enum class PropField : std::uint8_t {
     Connections,
     ConnDown,
     ConnUp,
+    VerifyChecksum,
     SaveResume,
     Save,
     Cancel,
@@ -54,6 +55,9 @@ struct PropertiesForm {
         }
         if (categories.empty()) {
             categories.emplace_back("General");
+        }
+        if (!rec.category.empty() && !std::ranges::contains(categories, rec.category)) {
+            categories.push_back(rec.category);
         }
         for (std::size_t i = 0; i < categories.size(); ++i) {
             if (categories.at(i) == rec.category) {

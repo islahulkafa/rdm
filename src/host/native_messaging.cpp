@@ -160,6 +160,11 @@ Result<PipeCommand> ParseNativeHostRequest(std::string_view json) {
     read_opt("filename", cmd.filename);
     read_opt("referer", cmd.referer);
     read_opt("cookies", cmd.cookies);
+    read_opt("user_agent", cmd.user_agent);
+    if (cmd.user_agent.find_first_of("\r\n\0", 0, 3) != std::string::npos) {
+        return MakeError(ErrorCode::InvalidArgument, "Invalid browser User-Agent");
+    }
+    cmd.browser_capture = true;
     read_opt("category", cmd.category);
     read_opt("save_dir", cmd.save_dir);
     if (const auto* v = parsed->Find("auto_start"); v != nullptr && v->IsBool()) {

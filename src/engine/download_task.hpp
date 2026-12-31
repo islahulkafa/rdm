@@ -91,7 +91,9 @@ struct DownloadConfig {
     std::string expected_checksum; // e.g. "sha256:<hex>", "sha1:<hex>", "md5:<hex>"
     bool null_sink{false};
     bool restart_on_resource_change{true};
+    bool validate_refreshed_address{false};
     std::chrono::milliseconds stall_timeout{std::chrono::seconds(15)};
+    std::chrono::milliseconds rate_limit_recovery_interval{std::chrono::seconds(30)};
 };
 
 class DownloadTask : public std::enable_shared_from_this<DownloadTask> {
@@ -106,13 +108,17 @@ public:
     static void Probe(IoContext& ctx, HttpConnectionPool& conn_pool, const DownloadConfig& config,
                       std::function<void(Result<ProbeResult>)> cb);
 
-    void Start(DoneCallback on_done = nullptr);
+    [[nodiscard]] std::uint64_t PrepareLaunch() noexcept;
+    bool Start(DoneCallback on_done = nullptr,
+               std::optional<std::uint64_t> expected_epoch = std::nullopt);
     void Pause();
     void Resume(DoneCallback on_done = nullptr);
     void Cancel(bool delete_files = false);
 
     // Replaces URL (including mirrors) after link expiration (403/410) while keeping .part.
     [[nodiscard]] Result<void> RefreshUrl(std::string new_url);
+    void RefreshAddress(std::string url, std::string referer, std::string cookies,
+                        std::string user_agent);
     [[nodiscard]] Result<void> UpdateTransferMetadata(std::string new_url, std::string referer,
                                                       std::string cookies, std::string checksum);
 
@@ -122,24 +128,37 @@ public:
     [[nodiscard]] TaskSnapshot Snapshot() const;
 
 private:
+    friend class Engine;
     struct ActiveWorker;
+    struct LaunchTimer;
+
+    [[nodiscard]] std::optional<std::uint64_t> InvalidateForPause() noexcept;
+    [[nodiscard]] std::uint64_t InvalidateLaunch() noexcept;
+    [[nodiscard]] bool IsLaunchCurrent(std::uint64_t epoch) const noexcept;
+    [[nodiscard]] bool IsTransferCurrentLocked(std::uint64_t epoch) const noexcept;
+    void Pause(std::optional<std::uint64_t> stop_epoch);
+    void Cancel(bool delete_files, std::optional<std::uint64_t> stop_epoch);
 
     DownloadTask(IoContext& ctx, AsyncDnsResolver& dns, BufferPool& pool, DownloadConfig config);
 
-    void StartFreshOrResume();
-    void LaunchInitialProbeGet();
-    void SpawnSegmentedWorkers();
-    void LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx);
+    void StartFreshOrResume(std::uint64_t epoch);
+    void LaunchInitialProbeGet(std::uint64_t epoch);
+    void PublishRequest(const std::shared_ptr<ActiveWorker>& worker,
+                        std::shared_ptr<HttpStreamRequest> request);
+    void RestartChangedResource(std::uint64_t epoch);
+    void ConfigureTransfer(HttpStreamOptions& options);
+    void SpawnSegmentedWorkers(std::optional<std::uint64_t> expected_epoch = std::nullopt);
+    void LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx, std::uint64_t epoch);
     [[nodiscard]] bool FlushWorkerStaging(const std::shared_ptr<ActiveWorker>& w,
                                           bool wait_if_full);
     void OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Result<void> res,
                           std::optional<int> http_status, std::optional<std::uint32_t> retry_after);
-    void ScheduleRetry(std::optional<std::uint32_t> retry_after);
-    void ArmCheckpointTimer();
-    void SaveCheckpointNow();
+    void ScheduleRetry(std::optional<std::uint32_t> retry_after, std::uint64_t epoch);
+    void ArmCheckpointTimer(std::uint64_t epoch);
+    void SaveCheckpointNow(std::optional<std::uint64_t> expected_epoch = std::nullopt);
     void CheckCompletion();
     void FinalizeDownload();
-    void FailTask(Error err);
+    void FailTask(Error err, std::optional<std::uint64_t> expected_epoch = std::nullopt);
 
     std::string ActiveUrl(std::size_t mirror_idx) const;
     std::filesystem::path CtlPathForPart(const std::filesystem::path& part) const;
@@ -153,6 +172,7 @@ private:
 
     mutable std::mutex mutex_;
     TaskState state_{TaskState::Queued};
+    std::uint64_t launch_epoch_{0};
     std::string final_url_;
     std::string filename_;
     std::filesystem::path part_path_;
@@ -161,7 +181,11 @@ private:
     std::string etag_;
     std::string last_modified_;
     bool resumable_{false};
+    bool validating_refresh_{false};
+    bool use_if_match_{false};
     std::uint32_t adaptive_max_conns_{8};
+    std::chrono::steady_clock::time_point last_rate_limit_or_recovery_{};
+    std::chrono::steady_clock::time_point retry_not_before_{};
     std::uint32_t consecutive_failures_{0};
     std::size_t current_mirror_idx_{0};
     std::uint64_t seq_written_offset_{0};

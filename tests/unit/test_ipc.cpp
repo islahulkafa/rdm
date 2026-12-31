@@ -35,6 +35,13 @@ TEST(PipeIpcTest, RejectsInvalidAndOversizeFramesAndCommands) {
     EXPECT_FALSE(rdm::DecodePipeCommandJson(R"({"cmd":"add"})").has_value());
     EXPECT_FALSE(rdm::DecodePipeCommandJson(R"({"cmd":"add","url":"ftp://bad"})").has_value());
 
+    EXPECT_FALSE(rdm::DecodePipeCommandJson(
+        R"({"cmd":"add","url":"https://example.com","user_agent":"bad\r\nX: injected"})"));
+    const auto browser = rdm::DecodePipeCommandJson(
+        R"({"cmd":"add","url":"https://example.com","user_agent":"Browser/1"})");
+    ASSERT_TRUE(browser);
+    EXPECT_NE(rdm::EncodePipeCommandJson(*browser).find("Browser/1"), std::string::npos);
+
     rdm::PipeCommand add_cmd;
     add_cmd.kind = rdm::PipeCommand::Kind::Add;
     add_cmd.url = "https://example.com/file.zip";
@@ -50,6 +57,8 @@ TEST(PipeIpcTest, RejectsInvalidAndOversizeFramesAndCommands) {
     EXPECT_EQ(decoded->filename, add_cmd.filename);
     EXPECT_EQ(decoded->referer, add_cmd.referer);
     EXPECT_FALSE(decoded->auto_start);
+    EXPECT_FALSE(decoded->browser_capture);
+    EXPECT_TRUE(decoded->user_agent.empty());
 
     rdm::PipeCommand ping_cmd;
     ping_cmd.kind = rdm::PipeCommand::Kind::Ping;

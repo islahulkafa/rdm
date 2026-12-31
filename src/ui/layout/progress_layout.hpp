@@ -44,7 +44,7 @@ namespace rdm {
     }
 }
 
-enum class ProgressControl { None, Details, Toggle, Cancel, Hide };
+enum class ProgressControl { None, Details, OpenFolder, CopyUrl, Toggle, Cancel, Hide };
 
 struct ProgressLayout {
     static constexpr int kWidth = 520;
@@ -60,6 +60,10 @@ struct ProgressLayout {
         switch (control) {
         case Details:
             return {12, 216, 88, 28};
+        case OpenFolder:
+            return {112, 216, 28, 28};
+        case CopyUrl:
+            return {148, 216, 28, 28};
         case Toggle:
             return {252, 216, 80, 28};
         case Cancel:
@@ -79,6 +83,10 @@ struct ProgressLayout {
         case Details:
         case Hide:
             return true;
+        case OpenFolder:
+            return !confirming_cancel && (!item.final_path.empty() || !item.save_dir.empty());
+        case CopyUrl:
+            return !confirming_cancel && !item.url.empty();
         case Cancel:
             return live;
         case Toggle:
@@ -112,7 +120,8 @@ struct ProgressLayout {
     }
 
 private:
-    static constexpr std::array kOrder{ProgressControl::Details, ProgressControl::Toggle,
+    static constexpr std::array kOrder{ProgressControl::Details, ProgressControl::OpenFolder,
+                                       ProgressControl::CopyUrl, ProgressControl::Toggle,
                                        ProgressControl::Cancel, ProgressControl::Hide};
 };
 

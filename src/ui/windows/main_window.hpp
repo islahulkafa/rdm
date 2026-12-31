@@ -32,12 +32,15 @@ struct MainWindowActions {
     std::function<void()> on_import_urls;
     std::function<void(std::vector<DownloadId>)> on_export_urls;
     std::function<void(DownloadId)> on_open_properties;
+    std::function<void(DownloadId)> on_verify_checksum;
     std::function<void(std::uint64_t bps)> on_set_speed_limit;
     std::function<void()> on_open_settings;
     std::function<void()> on_open_scheduler;
     std::function<void()> on_open_about;
     std::function<void()> on_open_crashes;
     std::function<void(DownloadId)> on_open_progress;
+    std::function<void(DownloadId)> on_refresh_address;
+    std::function<void()> on_cancel_refresh_address;
     std::function<void(std::vector<DownloadId>)> on_request_remove;
     std::function<void()> on_toggle_clipboard_monitor;
     std::function<void()> on_clipboard_update;
@@ -58,6 +61,7 @@ public:
 
     void OnSnapshot(std::shared_ptr<const EngineSnapshot> snap, bool force_redraw = false);
     void SetCrashNotice(const std::optional<CrashNotice>& notice);
+    void SetRefreshNotice(std::optional<std::string> filename);
     void UpdatePalette(bool dark_title_bar) noexcept;
     void SyncUiStateToPlacement() noexcept;
     void RequestRedraw() noexcept { host_.RequestRedraw(); }
@@ -70,7 +74,7 @@ public:
     [[nodiscard]] std::vector<DownloadId> SelectedIds() const;
 
 private:
-    enum class CrashAction { Open, Dismiss };
+    enum class NoticeAction { Open, Dismiss, CancelRefresh };
 
     enum class SidebarFilterKind {
         All,
@@ -124,12 +128,15 @@ private:
     void Layout(float width, float height);
     void UpdateToolbarEnablement();
     void DispatchToolbarAction(int id);
-    void ActivateCrashAction(CrashAction action);
-    [[nodiscard]] std::optional<CrashAction> HitTestCrashAction(float x, float y) const noexcept;
+    void ActivateNoticeAction(NoticeAction action);
+    void CycleNoticeFocus(bool reverse);
+    [[nodiscard]] std::optional<NoticeAction> HitTestNoticeAction(float x, float y) const noexcept;
     void OpenMenuBarDropdown(std::size_t menu_idx);
     void OpenSpeedLimiterMenu(float x, float y);
     void OpenContextMenuAt(float x, float y);
     void HandleContextMenuCommand(std::uint32_t cmd);
+    void HandleContextMenuKey(std::uint32_t key);
+    void OpenQueueOrderMenu();
     void ApplyRowSelectionClick(std::size_t row_idx, bool ctrl, bool shift);
     void ToggleSidebarGroup(int group_id);
     [[nodiscard]] ColorRgba ResolveTone(IconTone tone) const noexcept;
@@ -170,8 +177,11 @@ private:
     SkRect crash_banner_rect_{SkRect::MakeEmpty()};
     SkRect crash_open_rect_{SkRect::MakeEmpty()};
     SkRect crash_dismiss_rect_{SkRect::MakeEmpty()};
-    std::optional<CrashAction> crash_focus_;
-    std::optional<CrashAction> crash_pressed_;
+    std::optional<std::string> refresh_filename_;
+    SkRect refresh_banner_rect_{SkRect::MakeEmpty()};
+    SkRect refresh_cancel_rect_{SkRect::MakeEmpty()};
+    std::optional<NoticeAction> notice_focus_;
+    std::optional<NoticeAction> notice_pressed_;
     SkRect search_bar_rect_{SkRect::MakeEmpty()};
     SkRect search_rect_{SkRect::MakeEmpty()};
     SkRect search_close_rect_{SkRect::MakeEmpty()};
@@ -210,6 +220,7 @@ private:
 
     // Context / dropdown menu
     bool context_menu_open_{false};
+    std::optional<std::size_t> context_menu_focus_;
     SkRect context_menu_rect_{SkRect::MakeEmpty()};
     std::vector<ContextMenuItem> context_menu_items_;
 

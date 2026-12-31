@@ -9,15 +9,18 @@
 #include "os/crash_handler.hpp"
 #include "os/paths.hpp"
 #include "ui/platform/windows_integration.hpp"
+#include "ui/windows/category_dialog.hpp"
 
 #include "include/core/SkImageInfo.h"
 #include "include/core/SkPixmap.h"
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <format>
 #include <fstream>
+#include <shellapi.h>
 #include <sstream>
 #include <vector>
 
@@ -105,6 +108,9 @@ void App::RefreshTheme() {
     if (complete_dlg_) {
         complete_dlg_->UpdatePalette(palette_, dark);
     }
+    if (checksum_dlg_) {
+        checksum_dlg_->UpdatePalette(palette_, dark);
+    }
     if (properties_dlg_) {
         properties_dlg_->UpdatePalette(palette_, dark);
     }
@@ -164,6 +170,7 @@ bool App::InitEngineAndState(const AppStartupOptions& opts, bool load_state) {
     add_url_dlg_ = std::make_unique<AddUrlDialog>(gpu_, *engine_, fonts_, palette_);
     batch_dlg_ = std::make_unique<BatchDialog>(gpu_, *engine_, fonts_, palette_);
     properties_dlg_ = std::make_unique<PropertiesDialog>(gpu_, *engine_, fonts_, palette_);
+    checksum_dlg_ = std::make_unique<VerifyChecksumDialog>(gpu_, fonts_, palette_);
     settings_dlg_ = std::make_unique<SettingsDialog>(gpu_, *engine_, fonts_, palette_);
     scheduler_dlg_ = std::make_unique<SchedulerDialog>(gpu_, *engine_, fonts_, palette_);
     remove_dlg_ = std::make_unique<RemoveDialog>(gpu_, fonts_, palette_);
@@ -178,6 +185,7 @@ void App::ShutdownAll() noexcept {
     progress_windows_.clear();
     add_url_dlg_.reset();
     batch_dlg_.reset();
+    checksum_dlg_.reset();
     properties_dlg_.reset();
     settings_dlg_.reset();
     scheduler_dlg_.reset();
@@ -248,7 +256,7 @@ int App::Run(const AppStartupOptions& opts) {
 
     MainWindowActions actions;
     actions.on_add_url = [this](std::string initial) {
-        OpenAddUrlDialog(AddUrlPrefill{std::move(initial), {}, {}, {}, {}, {}});
+        OpenAddUrlDialog(AddUrlPrefill{std::move(initial), {}, {}, {}, {}, {}, {}});
     };
     actions.on_open_batch = [this]() {
         batch_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive());
@@ -291,7 +299,13 @@ int App::Run(const AppStartupOptions& opts) {
         }
     };
     actions.on_open_properties = [this](DownloadId id) {
-        properties_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), id);
+        properties_dlg_->Open(main_window_->Hwnd(), IsDarkThemeActive(), id, {},
+                              [this](DownloadId selected) {
+                                  OpenChecksumDialog(selected, properties_dlg_->Hwnd());
+                              });
+    };
+    actions.on_verify_checksum = [this](DownloadId id) {
+        OpenChecksumDialog(id, main_window_->Hwnd());
     };
     actions.on_set_speed_limit = [this](std::uint64_t bps) {
         auto next = engine_->Settings();
@@ -304,6 +318,7 @@ int App::Run(const AppStartupOptions& opts) {
             [this](const AppSettings& next) {
                 RefreshTheme();
                 if (main_window_) {
+                    main_window_->OnSnapshot(engine_->Snapshot(), true);
                     main_window_->Window().SetTrayClipboardChecked(next.clipboard_monitor);
                     (void)main_window_->Window().SetClipboardWatcherEnabled(
                         next.clipboard_monitor);
@@ -329,6 +344,8 @@ int App::Run(const AppStartupOptions& opts) {
     };
     actions.on_open_crashes = [this] { OpenCrashDirectory(); };
     actions.on_open_progress = [this](DownloadId id) { OpenProgressWindow(id); };
+    actions.on_refresh_address = [this](DownloadId id) { StartAddressRefresh(id); };
+    actions.on_cancel_refresh_address = [this] { CancelAddressRefresh(); };
     actions.on_request_remove = [this](std::vector<DownloadId> ids) {
         RemoveRequestInfo req;
         req.ids = std::move(ids);
@@ -445,12 +462,85 @@ int App::Run(const AppStartupOptions& opts) {
     });
 
     if (opts.initial_url && LooksLikeHttpUrl(*opts.initial_url)) {
-        OpenAddUrlDialog(AddUrlPrefill{*opts.initial_url, {}, {}, {}, {}, {}});
+        OpenAddUrlDialog(AddUrlPrefill{*opts.initial_url, {}, {}, {}, {}, {}, {}});
     }
 
     const int exit_code = Win32Window::RunMessageLoop();
     ShutdownAll();
     return exit_code;
+}
+
+void App::OpenChecksumDialog(DownloadId id, HWND owner) {
+    const auto record = engine_->GetDownloadRecord(id);
+    if (record && record->state == TaskState::Completed && !record->final_path.empty()) {
+        checksum_dlg_->Open(owner, IsDarkThemeActive(), *record);
+    }
+}
+
+void App::StartAddressRefresh(DownloadId id) {
+    const auto record = engine_->GetDownloadRecord(id);
+    if (!record || record->state == TaskState::Completed) {
+        return;
+    }
+    const auto state = record->state;
+    if (state == TaskState::Verifying) {
+        main_window_->Window().ShowTrayBalloon(L"Refresh Download Address",
+                                               L"Wait for file verification to finish.");
+        return;
+    }
+    if ((state == TaskState::Starting || state == TaskState::Downloading ||
+         state == TaskState::Queued) && !engine_->Pause(id)) {
+        main_window_->Window().ShowTrayBalloon(L"Refresh Download Address",
+                                               L"Could not pause the download.");
+        return;
+    }
+    pending_refresh_id_ = id;
+    main_window_->SetRefreshNotice(record->filename.empty() ? "this download" : record->filename);
+
+    const auto page = Url::Parse(record->referer);
+    if (!page || (page->scheme != "http" && page->scheme != "https") ||
+        !page->username.empty() || !page->password.empty() ||
+        record->referer.find_first_of(" \"\t\\") != std::string::npos) {
+        return;
+    }
+    const auto address = Utf8ToWide(record->referer);
+    SHELLEXECUTEINFOW open{};
+    open.cbSize = sizeof(open);
+    open.fMask = SEE_MASK_FLAG_NO_UI;
+    open.hwnd = main_window_->Hwnd();
+    open.lpVerb = L"open";
+    open.lpFile = address ? address->c_str() : nullptr;
+    open.nShow = SW_SHOWNORMAL;
+    if (!address || ShellExecuteExW(&open) == FALSE) {
+        main_window_->Window().ShowTrayBalloon(L"Refresh Download Address",
+                                               L"Open the download page in your browser.");
+    }
+}
+
+void App::CancelAddressRefresh() {
+    pending_refresh_id_.reset();
+    main_window_->SetRefreshNotice(std::nullopt);
+}
+
+bool App::ConsumeAddressRefresh(const PipeCommand& cmd) {
+    if (!pending_refresh_id_ || !cmd.browser_capture) {
+        return false;
+    }
+    const auto id = *pending_refresh_id_;
+    CancelAddressRefresh();
+    // Keep the capture intact for the normal Add URL flow if the target is no longer eligible.
+    if (!engine_->RefreshDownloadAddress(id, cmd.url, cmd.referer, cmd.cookies, cmd.user_agent)) {
+        return false;
+    }
+    auto& window = main_window_->Window();
+    window.ShowAndRestore();
+    if (!engine_->Resume(id)) {
+        window.ShowTrayBalloon(L"Refresh Download Address",
+                               L"Address updated, but the download could not resume.");
+    } else if (engine_->Settings().show_progress_windows) {
+        OpenProgressWindow(id);
+    }
+    return true;
 }
 
 void App::ProcessWake() {
@@ -459,6 +549,14 @@ void App::ProcessWake() {
     }
     const auto snap = engine_->Snapshot();
     main_window_->OnSnapshot(snap);
+    if (pending_refresh_id_ && snap &&
+        std::ranges::none_of(snap->items, [this](const DownloadItemSnapshot& item) {
+            return item.id == *pending_refresh_id_ &&
+                   (item.state == TaskState::Paused || item.state == TaskState::Failed ||
+                    item.state == TaskState::Cancelled);
+        })) {
+        CancelAddressRefresh();
+    }
     SetSystemSleepInhibited(snap && snap->active_count > 0U);
 
     if (snap) {
@@ -495,8 +593,12 @@ void App::ProcessWake() {
             batch_dlg_->Open(DialogOwnerIfForeground(), IsDarkThemeActive(),
                              std::move(cmd.batch_text));
         } else if (cmd.kind == PipeCommand::Kind::Add && LooksLikeHttpUrl(cmd.url)) {
+            if (ConsumeAddressRefresh(cmd)) {
+                continue;
+            }
             AddUrlPrefill prefill;
             prefill.url = std::move(cmd.url);
+            prefill.user_agent = std::move(cmd.user_agent);
             prefill.filename = std::move(cmd.filename);
             prefill.referer = std::move(cmd.referer);
             prefill.cookies = std::move(cmd.cookies);
@@ -610,7 +712,7 @@ void App::HandleDroppedFiles(const std::vector<std::filesystem::path>& files) {
 }
 
 void App::HandleDroppedOrClipboardUrl(std::string url) {
-    OpenAddUrlDialog(AddUrlPrefill{std::move(url), {}, {}, {}, {}, {}});
+    OpenAddUrlDialog(AddUrlPrefill{std::move(url), {}, {}, {}, {}, {}, {}});
 }
 
 void App::ExecutePostAction(PostQueueAction action, const std::string& command) {
@@ -651,7 +753,8 @@ int App::RunSelfTest() {
     }
 
     auto render_check = [&](int w, int h, auto&& draw_fn,
-                            std::optional<bool> warning_banner = std::nullopt) -> bool {
+                            std::optional<bool> warning_banner = std::nullopt,
+                            bool refresh_banner = false) -> bool {
         const SkImageInfo info = SkImageInfo::MakeN32Premul(w, h);
         sk_sp<SkSurface> surf =
             SkSurfaces::RenderTarget(gpu_.GrContext(), skgpu::Budgeted::kNo, info);
@@ -673,7 +776,10 @@ int App::RunSelfTest() {
         if (warning_banner.has_value()) {
             const SkPixmap image(info, pixels.data(), static_cast<std::size_t>(w) * 4U);
             const bool warning_accent = image.getColor(1, 100) == ToSkColor(palette_.status_warning);
-            return warning_accent == *warning_banner;
+            const int refresh_y = *warning_banner ? 132 : 100;
+            const bool refresh_accent =
+                image.getColor(1, refresh_y) == ToSkColor(palette_.accent_primary);
+            return warning_accent == *warning_banner && refresh_accent == refresh_banner;
         }
         const std::uint32_t bg = pixels.front();
         return std::any_of(pixels.begin(), pixels.end(), [bg](std::uint32_t p) { return p != bg; });
@@ -708,10 +814,17 @@ int App::RunSelfTest() {
     ok &= render_check(1160, 680, render_main, false);
     mw.SetCrashNotice(CrashNotice{});
     ok &= render_check(1160, 680, render_main, true);
+    mw.SetRefreshNotice("test.zip");
+    ok &= render_check(1160, 680, render_main, true, true);
     mw.SetCrashNotice(std::nullopt);
+    ok &= render_check(1160, 680, render_main, false, true);
+    mw.SetRefreshNotice(std::nullopt);
     ok &= render_check(1160, 680, render_main, false);
     ok &= render_check(520, 252, [&](SkCanvas* c, float w, float h) { pw.RenderOffscreen(c, w, h); });
     ok &= render_check(560, 226, [&](SkCanvas* c, float w, float h) { add_url_dlg_->RenderOffscreen(c, w, h); });
+    ok &= render_check(520, 288, [&](SkCanvas* c, float w, float h) { checksum_dlg_->RenderOffscreen(c, w, h); });
+    CategoryDialog category(gpu_, fonts_, palette_);
+    ok &= render_check(460, 268, [&](SkCanvas* c, float w, float h) { category.RenderOffscreen(c, w, h); });
     ok &= render_check(540, 416, [&](SkCanvas* c, float w, float h) { properties_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(580, 440, [&](SkCanvas* c, float w, float h) { batch_dlg_->RenderOffscreen(c, w, h); });
     ok &= render_check(580, 372, [&](SkCanvas* c, float w, float h) { settings_dlg_->RenderOffscreen(c, w, h); });
@@ -732,6 +845,11 @@ int App::RunSelfTest() {
     int open_crashes_count = 0;
     MainWindowActions actions;
     actions.on_open_crashes = [&open_crashes_count] { ++open_crashes_count; };
+    int cancel_count = 0;
+    actions.on_cancel_refresh_address = [this, &cancel_count] {
+        ++cancel_count;
+        main_window_->SetRefreshNotice(std::nullopt);
+    };
     main_window_ = std::make_unique<MainWindow>(gpu_, *engine_, fonts_, palette_, ui_state_,
                                                 std::move(actions));
     if (!main_window_->Create(true, true)) {
@@ -740,6 +858,7 @@ int App::RunSelfTest() {
         Win32Window::PumpPendingMessages();
         const HWND hwnd = main_window_->Hwnd();
         main_window_->SetCrashNotice(CrashNotice{});
+        main_window_->SetRefreshNotice("test.zip");
         (void)SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
         (void)SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0);
         ok &= open_crashes_count == 1;
@@ -748,6 +867,29 @@ int App::RunSelfTest() {
         const auto render_live_main = [this](SkCanvas* c, float w, float h) {
             main_window_->RenderOffscreen(c, w, h);
         };
+        ok &= render_check(1160, 680, render_live_main, false, true);
+        (void)SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+        (void)SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok &= cancel_count == 1;
+        PipeCommand add;
+        add.kind = PipeCommand::Kind::Add;
+        add.url = "https://example.com/file.zip";
+        pending_refresh_id_ = 42;
+        ok &= !ConsumeAddressRefresh(add) && pending_refresh_id_ == 42;
+        add.browser_capture = true;
+        ok &= !ConsumeAddressRefresh(add) && !pending_refresh_id_ && !add.url.empty();
+        AddDownloadRequest queued;
+        queued.url = add.url;
+        queued.start_immediately = false;
+        const auto target = engine_->AddDownload(std::move(queued));
+        if (target) {
+            StartAddressRefresh(*target);
+            add.cookies.assign(65537, 'x');
+            ok &= !ConsumeAddressRefresh(add) && !pending_refresh_id_ && !add.url.empty();
+            ok &= engine_->Remove(*target).has_value();
+        } else {
+            ok = false;
+        }
         ok &= render_check(1160, 680, render_live_main, false);
 
         ok &= about_dlg_->Open(hwnd, true, AboutDialogInfo{
@@ -762,11 +904,36 @@ int App::RunSelfTest() {
         about_dlg_->Close();
         Win32Window::PumpPendingMessages();
 
-        AddUrlPrefill prefill;
-        prefill.url = "https://example.com/selftest.zip";
-        prefill.filename = "selftest.zip";
-        (void)add_url_dlg_->Open(nullptr, true, std::move(prefill), [](AddDownloadRequest) {});
+        ok &= add_url_dlg_->Open(nullptr, true, {}, [](AddDownloadRequest) {});
         Win32Window::PumpPendingMessages();
+        if (const HWND dialog = add_url_dlg_->Hwnd()) {
+            const auto dpi = static_cast<int>(GetDpiForWindow(dialog));
+            const auto pointer = [dialog, dpi](UINT msg, int x, int y) {
+                (void)SendMessageW(dialog, msg, msg == WM_LBUTTONDOWN ? MK_LBUTTON : 0,
+                                   MAKELPARAM(MulDiv(x, dpi, 96), MulDiv(y, dpi, 96)));
+            };
+            const auto cursor_is = [dialog](LPCWSTR resource) {
+                (void)SendMessageW(dialog, WM_SETCURSOR, 0, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                return GetCursor() == LoadCursorW(nullptr, resource);
+            };
+            const auto click = [&pointer](int x, int y) {
+                pointer(WM_LBUTTONDOWN, x, y);
+                pointer(WM_LBUTTONUP, x, y);
+            };
+            pointer(WM_MOUSEMOVE, 100, 95);
+            ok &= cursor_is(IDC_IBEAM);
+            click(100, 62); // Open Category over the file-name field.
+            pointer(WM_MOUSEMOVE, 100, 95);
+            ok &= cursor_is(IDC_ARROW);
+            click(510, 203); // Dismiss the popup without activating Cancel behind it.
+            ok &= add_url_dlg_->IsOpen();
+            if (add_url_dlg_->IsOpen()) {
+                pointer(WM_MOUSEMOVE, 100, 95);
+                ok &= cursor_is(IDC_IBEAM);
+                click(510, 203);
+                ok &= !add_url_dlg_->IsOpen();
+            }
+        }
         add_url_dlg_->Close();
         Win32Window::PumpPendingMessages();
 

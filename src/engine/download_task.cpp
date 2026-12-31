@@ -16,11 +16,12 @@
 
 #include "base/log.hpp"
 #include "base/utf.hpp"
+#include "engine/checksum.hpp"
 #include "engine/file_naming.hpp"
 #include "engine/resume_file.hpp"
 #include "http/content_disposition.hpp"
 #include "os/file_io.hpp"
-#include "os/hash_cng.hpp"
+#include "os/paths.hpp"
 
 namespace rdm {
 
@@ -38,84 +39,29 @@ std::string ToLowerAscii(std::string_view s) {
     return out;
 }
 
-Result<void> VerifyFileChecksum(const std::filesystem::path& path, std::string_view spec) {
-    const std::size_t colon = spec.find(':');
-    if (colon == std::string_view::npos) {
-        return MakeError(ErrorCode::InvalidArgument, "Checksum must be alg:hex");
-    }
-    const std::string alg_str = ToLowerAscii(spec.substr(0, colon));
-    const std::string expected = ToLowerAscii(spec.substr(colon + 1));
-
-    HashAlgorithm alg = HashAlgorithm::Sha256;
-    if (alg_str == "sha256") {
-        alg = HashAlgorithm::Sha256;
-    } else if (alg_str == "sha1") {
-        alg = HashAlgorithm::Sha1;
-    } else if (alg_str == "md5") {
-        alg = HashAlgorithm::Md5;
-    } else {
-        return MakeError(ErrorCode::InvalidArgument, "Unsupported checksum algorithm: " + alg_str);
-    }
-
-    auto hasher = CngHash::Create(alg);
-    if (!hasher.has_value()) {
-        return std::unexpected(hasher.error());
-    }
-
-    const auto ext_path = ToExtendedLengthPath(path);
-    HANDLE h = CreateFileW(ext_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return MakeError(ErrorCode::IoError, "Failed to open file for checksum verification",
-                         static_cast<int>(GetLastError()));
-    }
-
-    std::vector<std::byte> buf(1024ULL * 1024ULL);
-    for (;;) {
-        DWORD rd = 0;
-        if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr)) {
-            const DWORD err = GetLastError();
-            CloseHandle(h);
-            return MakeError(ErrorCode::IoError, "Read error during checksum verification",
-                             static_cast<int>(err));
-        }
-        if (rd == 0) {
-            break;
-        }
-        auto u = hasher->Update(std::span<const std::byte>(buf.data(), rd));
-        if (!u.has_value()) {
-            CloseHandle(h);
-            return std::unexpected(u.error());
-        }
-    }
-    CloseHandle(h);
-
-    auto actual = hasher->FinishHex();
-    if (!actual.has_value()) {
-        return std::unexpected(actual.error());
-    }
-    if (*actual != expected) {
-        return MakeError(ErrorCode::HashMismatch,
-                         std::format("Checksum mismatch: expected {}, got {}", expected, *actual));
-    }
-    return {};
-}
-
 } // namespace
 
 struct DownloadTask::ActiveWorker {
     Segment segment{};
+    std::uint64_t epoch{0};
     std::size_t mirror_idx{0};
     bool is_probe_get{false};
     bool header_accepted{false};
     std::optional<int> http_status;
     std::optional<std::uint32_t> retry_after;
     bool resource_changed{false};
+    bool if_match_request{false};
+    bool retry_with_if_match{false};
+    bool unusable_conditional_range{false};
     bool flushing{false};
     std::uint64_t write_offset{0};
     std::uint64_t excess_drained{0};
     std::vector<std::byte> staging;
     std::shared_ptr<HttpStreamRequest> request;
+};
+
+struct DownloadTask::LaunchTimer : IoOp {
+    std::uint64_t epoch{0};
 };
 
 DownloadTask::DownloadTask(IoContext& ctx, AsyncDnsResolver& dns, BufferPool& pool,
@@ -126,6 +72,7 @@ DownloadTask::DownloadTask(IoContext& ctx, AsyncDnsResolver& dns, BufferPool& po
       config_(std::move(config)),
       rate_limiter_(config_.speed_limit_bps, DefaultClock(), config_.global_limiter),
       speed_meter_(DefaultClock()),
+      validating_refresh_(config_.validate_refreshed_address),
       adaptive_max_conns_(std::clamp<std::uint32_t>(config_.max_connections, 1U, 32U)) {
     config_.max_connections = adaptive_max_conns_;
     final_url_ = config_.url;
@@ -226,9 +173,43 @@ std::filesystem::path DownloadTask::CtlPathForPart(const std::filesystem::path& 
     return p;
 }
 
-void DownloadTask::Start(DoneCallback on_done) {
+std::uint64_t DownloadTask::PrepareLaunch() noexcept {
+    std::scoped_lock lock(mutex_);
+    return ++launch_epoch_;
+}
+
+std::optional<std::uint64_t> DownloadTask::InvalidateForPause() noexcept {
+    std::scoped_lock lock(mutex_);
+    if (state_ == TaskState::Completed || state_ == TaskState::Cancelled ||
+        state_ == TaskState::Verifying) {
+        return std::nullopt;
+    }
+    return ++launch_epoch_;
+}
+
+std::uint64_t DownloadTask::InvalidateLaunch() noexcept {
+    std::scoped_lock lock(mutex_);
+    return ++launch_epoch_;
+}
+
+bool DownloadTask::IsLaunchCurrent(std::uint64_t epoch) const noexcept {
+    std::scoped_lock lock(mutex_);
+    return launch_epoch_ == epoch;
+}
+
+bool DownloadTask::IsTransferCurrentLocked(std::uint64_t epoch) const noexcept {
+    return launch_epoch_ == epoch &&
+           (state_ == TaskState::Starting || state_ == TaskState::Downloading);
+}
+
+bool DownloadTask::Start(DoneCallback on_done, std::optional<std::uint64_t> expected_epoch) {
+    std::uint64_t epoch = 0;
     {
         std::scoped_lock lock(mutex_);
+        if (expected_epoch && *expected_epoch != launch_epoch_) {
+            return false;
+        }
+        epoch = expected_epoch ? *expected_epoch : ++launch_epoch_;
         if (on_done) {
             done_cb_ = std::move(on_done);
         }
@@ -236,23 +217,40 @@ void DownloadTask::Start(DoneCallback on_done) {
         last_error_.reset();
         finalizing_ = false;
         consecutive_failures_ = 0;
+        use_if_match_ = false;
+        adaptive_max_conns_ = config_.max_connections;
+        last_rate_limit_or_recovery_ = std::chrono::steady_clock::now();
+        retry_not_before_ = {};
         speed_meter_.Reset();
     }
-    ArmCheckpointTimer();
-    StartFreshOrResume();
+    ArmCheckpointTimer(epoch);
+    StartFreshOrResume(epoch);
+    return true;
 }
 
 void DownloadTask::Resume(DoneCallback on_done) {
-    Start(std::move(on_done));
+    (void)Start(std::move(on_done));
 }
 
 void DownloadTask::Pause() {
+    Pause(std::nullopt);
+}
+
+void DownloadTask::Pause(std::optional<std::uint64_t> stop_epoch) {
     std::vector<std::shared_ptr<HttpStreamRequest>> to_cancel;
     std::vector<std::shared_ptr<ActiveWorker>> to_flush;
     {
         std::scoped_lock lock(mutex_);
+        if (stop_epoch && *stop_epoch != launch_epoch_) {
+            return;
+        }
         if (state_ == TaskState::Completed || state_ == TaskState::Cancelled ||
-            state_ == TaskState::Paused) {
+            state_ == TaskState::Verifying) {
+            return;
+        }
+        const auto epoch = stop_epoch ? *stop_epoch : ++launch_epoch_;
+        stop_epoch = epoch;
+        if (state_ == TaskState::Paused) {
             return;
         }
         state_ = TaskState::Paused;
@@ -278,23 +276,41 @@ void DownloadTask::Pause() {
     for (auto& req : to_cancel) {
         req->Cancel();
     }
-    if (disk_writer_) {
-        (void)disk_writer_->FlushAndWait();
+    std::shared_ptr<DiskWriter> writer;
+    {
+        std::scoped_lock lock(mutex_);
+        if (*stop_epoch != launch_epoch_) {
+            return;
+        }
+        writer = std::move(disk_writer_);
+    }
+    if (writer) {
+        (void)writer->FlushAndWait();
     }
     conn_pool_.Clear();
     SaveCheckpointNow();
-    if (disk_writer_) {
-        disk_writer_->Close();
-        disk_writer_.reset();
+    if (writer) {
+        writer->Close();
     }
 }
 
 void DownloadTask::Cancel(bool delete_files) {
+    Cancel(delete_files, std::nullopt);
+}
+
+void DownloadTask::Cancel(bool delete_files, std::optional<std::uint64_t> stop_epoch) {
     std::vector<std::shared_ptr<HttpStreamRequest>> to_cancel;
+    std::shared_ptr<DiskWriter> writer;
     DoneCallback cb;
     std::filesystem::path part_copy;
     {
         std::scoped_lock lock(mutex_);
+        if (stop_epoch && *stop_epoch != launch_epoch_) {
+            return;
+        }
+        if (!stop_epoch) {
+            ++launch_epoch_;
+        }
         cancel_delete_files_ = delete_files;
         state_ = TaskState::Cancelled;
         if (checkpoint_timer_op_) {
@@ -309,15 +325,16 @@ void DownloadTask::Cancel(bool delete_files) {
             }
         }
         workers_.clear();
-        part_copy = part_path_;
+        part_copy = part_path_.empty() ? config_.resume_part_path : part_path_;
+        writer = std::move(disk_writer_);
         cb = std::move(done_cb_);
     }
     for (auto& req : to_cancel) {
         req->Cancel();
     }
-    if (disk_writer_) {
-        (void)disk_writer_->FlushAndWait();
-        disk_writer_->Close();
+    if (writer) {
+        (void)writer->FlushAndWait();
+        writer->Close();
     }
     conn_pool_.Clear();
     if (delete_files && !part_copy.empty()) {
@@ -362,6 +379,45 @@ Result<void> DownloadTask::UpdateTransferMetadata(std::string new_url, std::stri
     return {};
 }
 
+void DownloadTask::RefreshAddress(std::string url, std::string referer, std::string cookies,
+                                  std::string user_agent) {
+    const auto next = Url::Parse(url);
+    std::scoped_lock lock(mutex_);
+    const auto previous = Url::Parse(config_.url);
+    if (!previous || !next || !previous->SameOrigin(*next)) {
+        config_.username.clear();
+        config_.password.clear();
+        config_.extra_headers.clear();
+    }
+    validating_refresh_ = true;
+    config_.url = std::move(url);
+    config_.referer = std::move(referer);
+    config_.cookies = std::move(cookies);
+    if (!user_agent.empty()) {
+        config_.user_agent = std::move(user_agent);
+    }
+    final_url_ = config_.url;
+    current_mirror_idx_ = 0;
+    consecutive_failures_ = 0;
+}
+
+void DownloadTask::ConfigureTransfer(HttpStreamOptions& options) {
+    std::scoped_lock lock(mutex_);
+    const auto primary = Url::Parse(config_.url);
+    if (primary && primary->SameOrigin(options.url)) {
+        options.referer = config_.referer;
+        options.initial_cookies = config_.cookies;
+        options.username = config_.username;
+        options.password = config_.password;
+        options.extra_headers = config_.extra_headers;
+    }
+    options.user_agent = config_.user_agent;
+    options.proxy = config_.proxy;
+    options.tls = config_.tls;
+    options.rate_limiter = &rate_limiter_;
+    options.stall_timeout = config_.stall_timeout;
+}
+
 void DownloadTask::SetSpeedLimit(std::uint64_t bytes_per_sec) noexcept {
     rate_limiter_.SetRate(bytes_per_sec);
 }
@@ -372,10 +428,13 @@ void DownloadTask::SetMaxConnections(std::uint32_t max_conns) noexcept {
     adaptive_max_conns_ = std::min(adaptive_max_conns_, config_.max_connections);
 }
 
-void DownloadTask::StartFreshOrResume() {
+void DownloadTask::StartFreshOrResume(std::uint64_t epoch) {
     std::filesystem::path resume_path;
     {
         std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            return;
+        }
         if (!config_.null_sink) {
             resume_path = !config_.resume_part_path.empty() ? config_.resume_part_path : part_path_;
         }
@@ -384,6 +443,58 @@ void DownloadTask::StartFreshOrResume() {
         const auto ctl = CtlPathForPart(resume_path);
         auto loaded = LoadResumeFile(ctl);
         if (loaded.has_value() && loaded->has_total_size && loaded->total_size > 0) {
+            // A new address without a usable If-Range validator cannot prove byte identity.
+            if (loaded->etag.starts_with("W/")) {
+                loaded->etag.clear();
+            }
+            bool refreshed = false;
+            {
+                std::scoped_lock lock(mutex_);
+                if (!IsTransferCurrentLocked(epoch)) {
+                    return;
+                }
+                refreshed = validating_refresh_ || loaded->original_url != config_.url;
+                validating_refresh_ = refreshed;
+                part_path_ = resume_path;
+            }
+            std::error_code ec;
+            const auto part_size = std::filesystem::file_size(resume_path, ec);
+            const auto ranges = loaded->durable.Ranges();
+            if (ec || (!ranges.empty() && ranges.back().end > part_size)) {
+                FailTask(MakeError(ErrorCode::IoError,
+                                   "Partial file is missing or shorter than its saved ranges")
+                             .error(), epoch);
+                return;
+            }
+            if (refreshed && loaded->etag.empty() && loaded->last_modified.empty()) {
+                {
+                    std::scoped_lock lock(mutex_);
+                    if (!IsTransferCurrentLocked(epoch)) {
+                        return;
+                    }
+                    total_size_ = loaded->total_size;
+                    segments_ = std::make_unique<SegmentTable>(loaded->total_size,
+                                                               std::move(loaded->durable));
+                }
+                FailTask(MakeError(ErrorCode::ResourceChanged,
+                                   "Cannot validate the refreshed address for this partial file")
+                             .error(), epoch);
+                return;
+            }
+            // A sparse EOF and compressed durable ranges can exceed the space actually used.
+            const auto allocated = std::min(AllocatedBytesOnDisk(ToExtendedLengthPath(resume_path)),
+                                            loaded->durable.TotalBytes());
+            if (auto space = CheckAvailableDiskSpace(resume_path, loaded->total_size, allocated);
+                !space) {
+                FailTask(space.error(), epoch);
+                return;
+            }
+            {
+                std::scoped_lock lock(mutex_);
+                if (!IsTransferCurrentLocked(epoch)) {
+                    return;
+                }
+            }
             auto self = shared_from_this();
             auto dw = DiskWriter::Create(
                 ctx_, pool_, resume_path, false,
@@ -402,50 +513,55 @@ void DownloadTask::StartFreshOrResume() {
                 },
                 [self](Error err) { self->FailTask(std::move(err)); });
             if (!dw.has_value()) {
-                FailTask(dw.error());
+                FailTask(dw.error(), epoch);
                 return;
             }
             if (auto pre = (*dw)->Preallocate(loaded->total_size); !pre.has_value()) {
-                FailTask(pre.error());
+                FailTask(pre.error(), epoch);
                 return;
             }
             {
                 std::scoped_lock lock(mutex_);
-                part_path_ = resume_path;
-                final_path_ = resume_path;
+                if (!IsTransferCurrentLocked(epoch)) {
+                    return;
+                }
+                final_path_ = std::move(resume_path);
                 final_path_.replace_extension(L"");
                 filename_ = WideToUtf8(final_path_.filename().wstring()).value_or("download");
                 total_size_ = loaded->total_size;
                 etag_ = loaded->etag;
                 last_modified_ = loaded->last_modified;
-                if (!loaded->final_url.empty()) {
-                    final_url_ = loaded->final_url;
-                }
+                final_url_ = !refreshed && !loaded->final_url.empty()
+                                 ? loaded->final_url
+                                 : config_.url;
                 resumable_ = true;
                 disk_writer_ = std::move(*dw);
                 segments_ = std::make_unique<SegmentTable>(loaded->total_size,
                                                            std::move(loaded->durable));
                 state_ = TaskState::Downloading;
-                if (segments_->IsDurableComplete()) {
-                    CheckCompletion();
-                    return;
-                }
             }
+            CheckCompletion();
             SpawnSegmentedWorkers();
             return;
         }
     }
 
-    LaunchInitialProbeGet();
+    {
+        std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            return;
+        }
+        validating_refresh_ = false;
+    }
+    LaunchInitialProbeGet(epoch);
 }
 
-void DownloadTask::LaunchInitialProbeGet() {
+void DownloadTask::LaunchInitialProbeGet(std::uint64_t epoch) {
     std::string url_str;
     std::size_t mirror_idx = 0;
     {
         std::scoped_lock lock(mutex_);
-        if (state_ == TaskState::Paused || state_ == TaskState::Cancelled ||
-            state_ == TaskState::Failed) {
+        if (!IsTransferCurrentLocked(epoch)) {
             return;
         }
         mirror_idx = current_mirror_idx_;
@@ -453,12 +569,13 @@ void DownloadTask::LaunchInitialProbeGet() {
     }
     auto url_res = Url::Parse(url_str);
     if (!url_res.has_value()) {
-        FailTask(url_res.error());
+        FailTask(url_res.error(), epoch);
         return;
     }
 
     auto w = std::make_shared<ActiveWorker>();
     w->is_probe_get = true;
+    w->epoch = epoch;
     w->mirror_idx = mirror_idx;
     w->staging.reserve(kStagingFlushBytes);
 
@@ -466,24 +583,18 @@ void DownloadTask::LaunchInitialProbeGet() {
     opts.method = "GET";
     opts.url = *url_res;
     opts.range = ByteRange{0, 0}; // Sends "Range: bytes=0-"
-    opts.user_agent = config_.user_agent;
-    opts.referer = config_.referer;
-    opts.initial_cookies = config_.cookies;
-    opts.username = config_.username;
-    opts.password = config_.password;
-    opts.extra_headers = config_.extra_headers;
-    opts.proxy = config_.proxy;
-    opts.tls = config_.tls;
-    opts.rate_limiter = &rate_limiter_;
-    opts.stall_timeout = config_.stall_timeout;
+    ConfigureTransfer(opts);
 
     {
         std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            return;
+        }
         workers_.push_back(w);
     }
 
     auto self = shared_from_this();
-    w->request = HttpStreamRequest::Start(
+    auto request = HttpStreamRequest::Start(
         ctx_, conn_pool_, std::move(opts),
         [self, w](const HttpResponseHead& head, const Url& eff_url) -> bool {
             w->http_status = head.status_code;
@@ -492,6 +603,13 @@ void DownloadTask::LaunchInitialProbeGet() {
                 return false;
             }
 
+            {
+                std::scoped_lock lock(self->mutex_);
+                if (!self->IsTransferCurrentLocked(w->epoch) ||
+                    !std::ranges::contains(self->workers_, w)) {
+                    return false;
+                }
+            }
             std::string chosen_name = self->config_.preferred_filename;
             if (chosen_name.empty()) {
                 if (auto cd = ParseContentDisposition(head.Header("Content-Disposition"))) {
@@ -505,6 +623,24 @@ void DownloadTask::LaunchInitialProbeGet() {
                 ResolveUniquePath(self->config_.output_dir, chosen_name);
             std::filesystem::path part = target;
             part += L".part";
+
+            const auto declared_size = head.status_code == 206
+                                           ? (head.content_range ? head.content_range->total
+                                                                 : std::nullopt)
+                                           : head.content_length;
+            if (!self->config_.null_sink && declared_size) {
+                if (auto space = CheckAvailableDiskSpace(part, *declared_size); !space) {
+                    self->FailTask(space.error(), w->epoch);
+                    return false;
+                }
+            }
+            {
+                std::scoped_lock lock(self->mutex_);
+                if (!self->IsTransferCurrentLocked(w->epoch) ||
+                    !std::ranges::contains(self->workers_, w)) {
+                    return false;
+                }
+            }
 
             auto dw = DiskWriter::Create(
                 self->ctx_, self->pool_, part, self->config_.null_sink,
@@ -523,7 +659,7 @@ void DownloadTask::LaunchInitialProbeGet() {
                 },
                 [self](Error err) { self->FailTask(std::move(err)); });
             if (!dw.has_value()) {
-                self->FailTask(dw.error());
+                self->FailTask(dw.error(), w->epoch);
                 return false;
             }
 
@@ -533,11 +669,15 @@ void DownloadTask::LaunchInitialProbeGet() {
                 const std::uint64_t total = *head.content_range->total;
                 if (total > 0) {
                     if (auto pre = (*dw)->Preallocate(total); !pre.has_value()) {
-                        self->FailTask(pre.error());
+                        self->FailTask(pre.error(), w->epoch);
                         return false;
                     }
                 }
                 std::scoped_lock lock(self->mutex_);
+                if (!self->IsTransferCurrentLocked(w->epoch) ||
+                    !std::ranges::contains(self->workers_, w)) {
+                    return false;
+                }
                 self->final_url_ = eff_url.Canonical();
                 self->filename_ = chosen_name;
                 self->final_path_ = target;
@@ -559,11 +699,15 @@ void DownloadTask::LaunchInitialProbeGet() {
             } else {
                 if (head.content_length.has_value() && *head.content_length > 0) {
                     if (auto pre = (*dw)->Preallocate(*head.content_length); !pre.has_value()) {
-                        self->FailTask(pre.error());
+                        self->FailTask(pre.error(), w->epoch);
                         return false;
                     }
                 }
                 std::scoped_lock lock(self->mutex_);
+                if (!self->IsTransferCurrentLocked(w->epoch) ||
+                    !std::ranges::contains(self->workers_, w)) {
+                    return false;
+                }
                 self->final_url_ = eff_url.Canonical();
                 self->filename_ = chosen_name;
                 self->final_path_ = target;
@@ -587,7 +731,8 @@ void DownloadTask::LaunchInitialProbeGet() {
             bool stop = false;
             {
                 std::scoped_lock lock(self->mutex_);
-                if (self->state_ != TaskState::Downloading) {
+                if (self->state_ != TaskState::Downloading ||
+                    !self->IsTransferCurrentLocked(w->epoch)) {
                     return FlowDecision::Stop;
                 }
                 if (self->resumable_ && self->segments_) {
@@ -633,18 +778,37 @@ void DownloadTask::LaunchInitialProbeGet() {
         [self, w](Result<void> done) {
             self->OnWorkerFinished(w, std::move(done), w->http_status, w->retry_after);
         });
+    PublishRequest(w, std::move(request));
 }
 
-void DownloadTask::SpawnSegmentedWorkers() {
-    std::vector<Segment> to_spawn;
-    std::size_t mirror_idx = 0;
+void DownloadTask::PublishRequest(const std::shared_ptr<ActiveWorker>& worker,
+                                  std::shared_ptr<HttpStreamRequest> request) {
     {
         std::scoped_lock lock(mutex_);
-        if (state_ != TaskState::Downloading || !resumable_ || !segments_) {
+        if (IsTransferCurrentLocked(worker->epoch) && std::ranges::contains(workers_, worker)) {
+            worker->request = std::move(request);
+            return;
+        }
+    }
+    request->Cancel();
+}
+
+void DownloadTask::SpawnSegmentedWorkers(std::optional<std::uint64_t> expected_epoch) {
+    std::vector<Segment> to_spawn;
+    std::size_t mirror_idx = 0;
+    std::uint64_t epoch = 0;
+    {
+        std::scoped_lock lock(mutex_);
+        if ((expected_epoch && *expected_epoch != launch_epoch_) ||
+            state_ != TaskState::Downloading || !resumable_ || !segments_ ||
+            std::chrono::steady_clock::now() < retry_not_before_) {
             return;
         }
         mirror_idx = current_mirror_idx_;
-        while (workers_.size() + to_spawn.size() < adaptive_max_conns_) {
+        epoch = launch_epoch_;
+        // Validate a replacement URL before allowing parallel writes to the partial file.
+        const auto limit = validating_refresh_ ? 1U : adaptive_max_conns_;
+        while (workers_.size() + to_spawn.size() < limit) {
             auto seg = segments_->AcquireOrSplit();
             if (!seg.has_value()) {
                 break;
@@ -653,12 +817,17 @@ void DownloadTask::SpawnSegmentedWorkers() {
         }
     }
     for (const auto& seg : to_spawn) {
-        LaunchWorkerForSegment(seg, mirror_idx);
+        LaunchWorkerForSegment(seg, mirror_idx, epoch);
     }
 }
 
-void DownloadTask::LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx) {
-    const std::string url_str = ActiveUrl(mirror_idx);
+void DownloadTask::LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx,
+                                          std::uint64_t epoch) {
+    std::string url_str;
+    {
+        std::scoped_lock lock(mutex_);
+        url_str = ActiveUrl(mirror_idx);
+    }
     auto url_res = Url::Parse(url_str);
     if (!url_res.has_value()) {
         std::scoped_lock lock(mutex_);
@@ -670,6 +839,7 @@ void DownloadTask::LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx) {
 
     auto w = std::make_shared<ActiveWorker>();
     w->segment = seg;
+    w->epoch = epoch;
     w->mirror_idx = mirror_idx;
     w->write_offset = seg.cursor;
     w->staging.reserve(kStagingFlushBytes);
@@ -678,48 +848,83 @@ void DownloadTask::LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx) {
     opts.method = "GET";
     opts.url = *url_res;
     opts.range = ByteRange{seg.cursor, seg.end};
-    if (!etag_.empty()) {
-        opts.if_range = etag_;
-    } else if (!last_modified_.empty()) {
-        opts.if_range = last_modified_;
-    }
-    opts.user_agent = config_.user_agent;
-    opts.referer = config_.referer;
-    opts.initial_cookies = config_.cookies;
-    opts.username = config_.username;
-    opts.password = config_.password;
-    opts.extra_headers = config_.extra_headers;
-    opts.proxy = config_.proxy;
-    opts.tls = config_.tls;
-    opts.rate_limiter = &rate_limiter_;
-    opts.stall_timeout = config_.stall_timeout;
+    ConfigureTransfer(opts);
 
     {
         std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            return;
+        }
         if (state_ != TaskState::Downloading) {
             if (segments_) {
                 segments_->Release(seg.id);
             }
             return;
         }
+        if (use_if_match_ && !etag_.empty()) {
+            w->if_match_request = true;
+            std::erase_if(opts.extra_headers, [](const auto& header) {
+                const auto name = ToLowerAscii(header.first);
+                return name == "if-range" || name == "if-match";
+            });
+            opts.extra_headers.emplace_back("If-Match", etag_);
+        } else if (!etag_.empty() && !etag_.starts_with("W/")) {
+            opts.if_range = etag_;
+        } else if (!last_modified_.empty()) {
+            opts.if_range = last_modified_;
+        }
         workers_.push_back(w);
     }
 
     auto self = shared_from_this();
-    w->request = HttpStreamRequest::Start(
+    auto request = HttpStreamRequest::Start(
         ctx_, conn_pool_, std::move(opts),
         [self, w](const HttpResponseHead& head, const Url&) -> bool {
             w->http_status = head.status_code;
             w->retry_after = ParseRetryAfterSeconds(head.Header("Retry-After"));
-            if (head.status_code == 200) {
-                // Server ignored Range or If-Range failed (resource changed).
-                w->resource_changed = true;
+            if (head.status_code == 200 || head.status_code == 416 ||
+                (head.status_code == 412 && w->if_match_request)) {
+                std::scoped_lock lock(self->mutex_);
+                const auto& tag = self->etag_;
+                // Some servers ignore Range with If-Range even when the strong ETag matches.
+                const bool same_file = head.status_code == 200 && tag.size() >= 2 &&
+                    tag.front() == '"' && tag.back() == '"' && head.Header("ETag") == tag &&
+                    head.content_length && head.content_length == self->total_size_;
+                w->retry_with_if_match = same_file && !w->if_match_request;
+                w->unusable_conditional_range = w->if_match_request;
+                w->resource_changed = !same_file;
                 return false;
             }
             if (head.status_code != 206) {
                 return false;
             }
-            w->header_accepted = true;
+            bool validated = false;
+            {
+                std::scoped_lock lock(self->mutex_);
+                if (self->state_ != TaskState::Downloading ||
+                    !self->IsTransferCurrentLocked(w->epoch) ||
+                    !std::ranges::contains(self->workers_, w)) {
+                    return false;
+                }
+                const bool use_tag = !self->etag_.empty();
+                const auto actual = head.Header(use_tag ? "ETag" : "Last-Modified");
+                const auto& expected = use_tag ? self->etag_ : self->last_modified_;
+                if (!head.content_range || head.content_range->begin != w->segment.cursor ||
+                    head.content_range->total != self->total_size_ ||
+                    ((!actual.empty() || self->validating_refresh_ || w->if_match_request) &&
+                     !expected.empty() && actual != expected) ||
+                    (w->if_match_request && head.content_range->end != w->segment.end)) {
+                    w->resource_changed = true;
+                    w->unusable_conditional_range = w->if_match_request;
+                    return false;
+                }
+                validated = self->validating_refresh_;
+                self->validating_refresh_ = false;
+                w->header_accepted = true;
+            }
+            if (validated) {
+                self->SpawnSegmentedWorkers();
+            }
             return true;
         },
         [self, w](std::span<const std::byte> data) -> FlowDecision {
@@ -728,7 +933,8 @@ void DownloadTask::LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx) {
             bool stop = false;
             {
                 std::scoped_lock lock(self->mutex_);
-                if (self->state_ != TaskState::Downloading || !self->segments_) {
+                if (self->state_ != TaskState::Downloading || !self->segments_ ||
+                    !self->IsTransferCurrentLocked(w->epoch)) {
                     return FlowDecision::Stop;
                 }
                 auto adv = self->segments_->Advance(w->segment.id, data.size());
@@ -766,6 +972,7 @@ void DownloadTask::LaunchWorkerForSegment(Segment seg, std::size_t mirror_idx) {
         [self, w](Result<void> done) {
             self->OnWorkerFinished(w, std::move(done), w->http_status, w->retry_after);
         });
+    PublishRequest(w, std::move(request));
 }
 
 bool DownloadTask::FlushWorkerStaging(const std::shared_ptr<ActiveWorker>& w, bool wait_if_full) {
@@ -802,9 +1009,17 @@ bool DownloadTask::FlushWorkerStaging(const std::shared_ptr<ActiveWorker>& w, bo
     if (wait_if_full) {
         auto self = shared_from_this();
         dw->NotifyOnDrain([self, w]() {
+            std::shared_ptr<HttpStreamRequest> request;
+            {
+                std::scoped_lock lock(self->mutex_);
+                if (!self->IsTransferCurrentLocked(w->epoch)) {
+                    return;
+                }
+                request = w->request;
+            }
             (void)self->FlushWorkerStaging(w, true);
-            if (w->request) {
-                w->request->Resume();
+            if (request) {
+                request->Resume();
             }
         });
     }
@@ -814,6 +1029,12 @@ bool DownloadTask::FlushWorkerStaging(const std::shared_ptr<ActiveWorker>& w, bo
 void DownloadTask::OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Result<void> res,
                                     std::optional<int> http_status,
                                     std::optional<std::uint32_t> retry_after) {
+    {
+        std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(w->epoch) || !std::ranges::contains(workers_, w)) {
+            return;
+        }
+    }
     if (w->header_accepted) {
         (void)FlushWorkerStaging(w, true);
     }
@@ -826,9 +1047,7 @@ void DownloadTask::OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Resu
 
     {
         std::scoped_lock lock(mutex_);
-        std::erase(workers_, w);
-        if (state_ == TaskState::Paused || state_ == TaskState::Cancelled ||
-            state_ == TaskState::Failed || state_ == TaskState::Completed) {
+        if (!IsTransferCurrentLocked(w->epoch) || std::erase(workers_, w) == 0) {
             return;
         }
 
@@ -836,12 +1055,27 @@ void DownloadTask::OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Resu
             segments_->Release(w->segment.id);
         }
 
-        if (w->resource_changed) {
+        if (w->retry_with_if_match) {
+            use_if_match_ = true;
+        } else if (w->unusable_conditional_range) {
+            fatal_error = true;
+            fatal_err = MakeError(ErrorCode::ResourceChanged,
+                                  "Server did not return a matching byte range; partial file kept")
+                            .error();
+        } else if (w->resource_changed && validating_refresh_) {
+            fatal_error = true;
+            fatal_err = MakeError(ErrorCode::ResourceChanged,
+                                  "Refreshed address does not match the partial file")
+                            .error();
+        } else if (w->resource_changed) {
             resource_changed = true;
         } else if (!w->header_accepted && http_status.has_value()) {
             const int st = *http_status;
             if (st == 429 || st == 503) {
                 adaptive_max_conns_ = std::max<std::uint32_t>(1U, adaptive_max_conns_ / 2U);
+                last_rate_limit_or_recovery_ = std::chrono::steady_clock::now();
+                retry_not_before_ = std::max(retry_not_before_, last_rate_limit_or_recovery_ +
+                    std::chrono::seconds(retry_after.value_or(0)));
                 need_retry = true;
             } else if (RetryPolicy::IsRetryableHttpStatus(st)) {
                 need_retry = true;
@@ -877,37 +1111,12 @@ void DownloadTask::OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Resu
     }
 
     if (resource_changed) {
-        if (config_.restart_on_resource_change) {
-            {
-                std::scoped_lock lock(mutex_);
-                for (auto& ow : workers_) {
-                    if (ow && ow->request) {
-                        ow->request->Cancel();
-                    }
-                }
-                workers_.clear();
-                segments_.reset();
-                if (disk_writer_) {
-                    disk_writer_->Close();
-                    disk_writer_.reset();
-                }
-                std::error_code ec;
-                if (!part_path_.empty()) {
-                    std::filesystem::remove(part_path_, ec);
-                    std::filesystem::remove(CtlPathForPart(part_path_), ec);
-                }
-            }
-            LaunchInitialProbeGet();
-        } else {
-            FailTask(MakeError(ErrorCode::ResourceChanged,
-                               "Remote file changed since download started")
-                         .error());
-        }
+        RestartChangedResource(w->epoch);
         return;
     }
 
     if (fatal_error && fatal_err.has_value()) {
-        FailTask(std::move(*fatal_err));
+        FailTask(std::move(*fatal_err), w->epoch);
         return;
     }
 
@@ -936,7 +1145,7 @@ void DownloadTask::OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Resu
             return;
         }
         if (!downloaded_done && need_retry) {
-            ScheduleRetry(retry_after);
+            ScheduleRetry(retry_after, w->epoch);
             return;
         }
         CheckCompletion();
@@ -944,17 +1153,57 @@ void DownloadTask::OnWorkerFinished(const std::shared_ptr<ActiveWorker>& w, Resu
     }
 
     if (need_retry) {
-        ScheduleRetry(retry_after);
+        ScheduleRetry(retry_after, w->epoch);
     }
 }
 
-void DownloadTask::ScheduleRetry(std::optional<std::uint32_t> retry_after) {
+void DownloadTask::RestartChangedResource(std::uint64_t epoch) {
+    if (!config_.restart_on_resource_change) {
+        FailTask(MakeError(ErrorCode::ResourceChanged, "Remote file changed since download started")
+                     .error(), epoch);
+        return;
+    }
+    std::vector<std::shared_ptr<ActiveWorker>> workers;
+    std::shared_ptr<DiskWriter> writer;
+    std::filesystem::path part;
+    {
+        std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            return;
+        }
+        state_ = TaskState::Starting;
+        workers.swap(workers_);
+        writer = std::move(disk_writer_);
+        part = part_path_;
+        segments_.reset();
+        resumable_ = false;
+        use_if_match_ = false;
+        config_.resume_part_path.clear();
+    }
+    for (const auto& worker : workers) {
+        if (worker->request) {
+            worker->request->Cancel();
+        }
+    }
+    if (writer) {
+        writer->Close();
+    }
+    if (!part.empty() && !config_.null_sink) {
+        std::error_code ec;
+        std::filesystem::remove(part, ec);
+        std::filesystem::remove(CtlPathForPart(part), ec);
+    }
+    LaunchInitialProbeGet(epoch);
+}
+
+void DownloadTask::ScheduleRetry(std::optional<std::uint32_t> retry_after,
+                                 std::uint64_t epoch) {
     std::chrono::milliseconds delay{0};
     bool exhausted = false;
     std::optional<Error> err_to_report;
     {
         std::scoped_lock lock(mutex_);
-        if (state_ != TaskState::Downloading && state_ != TaskState::Starting) {
+        if (!IsTransferCurrentLocked(epoch)) {
             return;
         }
         if (consecutive_failures_ >= config_.retry_policy.max_attempts) {
@@ -969,44 +1218,53 @@ void DownloadTask::ScheduleRetry(std::optional<std::uint32_t> retry_after) {
     }
 
     if (exhausted && err_to_report.has_value()) {
-        FailTask(std::move(*err_to_report));
+        FailTask(std::move(*err_to_report), epoch);
         return;
     }
 
     auto self = shared_from_this();
-    auto timer_op = std::make_shared<IoOp>();
+    auto timer_op = std::make_shared<LaunchTimer>();
+    timer_op->epoch = epoch;
     timer_op->user_data = this;
     timer_op->owner_ref = std::make_shared<std::pair<std::shared_ptr<DownloadTask>, std::shared_ptr<IoOp>>>(self, timer_op);
     timer_op->complete = [](IoOp* op, DWORD, DWORD) {
         auto* task = static_cast<DownloadTask*>(op->user_data);
         bool resumable = false;
+        const auto epoch = static_cast<LaunchTimer*>(op)->epoch;
         {
             std::scoped_lock lock(task->mutex_);
-            if (task->state_ != TaskState::Downloading && task->state_ != TaskState::Starting) {
+            if (task->retry_timer_op_.get() != op || !task->IsTransferCurrentLocked(epoch)) {
                 return;
             }
             resumable = task->resumable_;
         }
         if (resumable) {
-            task->SpawnSegmentedWorkers();
+            task->SpawnSegmentedWorkers(epoch);
         } else {
-            task->LaunchInitialProbeGet();
+            task->LaunchInitialProbeGet(epoch);
         }
     };
     {
         std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            timer_op->owner_ref.reset();
+            return;
+        }
         if (retry_timer_op_) {
             retry_timer_op_->cancelled.store(true, std::memory_order_release);
         }
         retry_timer_op_ = timer_op;
+        delay = std::max(delay, std::chrono::ceil<std::chrono::milliseconds>(
+                                    retry_not_before_ - std::chrono::steady_clock::now()));
     }
     ctx_.ScheduleAfter(delay, timer_op.get());
     TryLog(LogLevel::Info, "download", "Download retry scheduled delay_ms={}", delay.count());
 }
 
-void DownloadTask::ArmCheckpointTimer() {
+void DownloadTask::ArmCheckpointTimer(std::uint64_t epoch) {
     auto self = shared_from_this();
-    auto timer_op = std::make_shared<IoOp>();
+    auto timer_op = std::make_shared<LaunchTimer>();
+    timer_op->epoch = epoch;
     timer_op->user_data = this;
     timer_op->owner_ref = std::make_shared<std::pair<std::shared_ptr<DownloadTask>, std::shared_ptr<IoOp>>>(self, timer_op);
     timer_op->complete = [](IoOp* op, DWORD, DWORD) {
@@ -1014,18 +1272,41 @@ void DownloadTask::ArmCheckpointTimer() {
         if (!task->alive_.load(std::memory_order_acquire)) {
             return;
         }
+        bool recover = false;
         TaskState st = TaskState::Queued;
+        const auto epoch = static_cast<LaunchTimer*>(op)->epoch;
         {
             std::scoped_lock lock(task->mutex_);
+            if (task->checkpoint_timer_op_.get() != op || !task->IsTransferCurrentLocked(epoch)) {
+                return;
+            }
             st = task->state_;
+            const auto now = std::chrono::steady_clock::now();
+            if (st == TaskState::Downloading && now >= task->retry_not_before_ &&
+                task->adaptive_max_conns_ < task->config_.max_connections &&
+                now - task->last_rate_limit_or_recovery_ >=
+                    task->config_.rate_limit_recovery_interval) {
+                ++task->adaptive_max_conns_;
+                task->last_rate_limit_or_recovery_ = now;
+                recover = true;
+            }
+        }
+        if (recover) {
+            task->SpawnSegmentedWorkers(epoch);
         }
         if (st == TaskState::Downloading) {
-            task->SaveCheckpointNow();
-            task->ArmCheckpointTimer();
+            task->SaveCheckpointNow(epoch);
+        }
+        if (st == TaskState::Downloading || st == TaskState::Starting) {
+            task->ArmCheckpointTimer(epoch);
         }
     };
     {
         std::scoped_lock lock(mutex_);
+        if (!IsTransferCurrentLocked(epoch)) {
+            timer_op->owner_ref.reset();
+            return;
+        }
         if (checkpoint_timer_op_) {
             checkpoint_timer_op_->cancelled.store(true, std::memory_order_release);
         }
@@ -1034,12 +1315,15 @@ void DownloadTask::ArmCheckpointTimer() {
     ctx_.ScheduleAfter(std::chrono::seconds(5), timer_op.get());
 }
 
-void DownloadTask::SaveCheckpointNow() {
+void DownloadTask::SaveCheckpointNow(std::optional<std::uint64_t> expected_epoch) {
     ResumeState rs;
+    std::shared_ptr<DiskWriter> writer;
     std::filesystem::path part;
     {
         std::scoped_lock lock(mutex_);
-        if (!resumable_ || !segments_ || config_.null_sink || part_path_.empty()) {
+        if ((expected_epoch && !IsTransferCurrentLocked(*expected_epoch)) || validating_refresh_ ||
+            !resumable_ || !segments_ || config_.null_sink ||
+            part_path_.empty()) {
             return;
         }
         part = part_path_;
@@ -1050,9 +1334,10 @@ void DownloadTask::SaveCheckpointNow() {
         rs.final_url = final_url_;
         rs.original_url = config_.url;
         rs.durable = segments_->Durable();
+        writer = disk_writer_;
     }
-    if (disk_writer_) {
-        (void)disk_writer_->FlushAndWait();
+    if (writer && !writer->FlushAndWait()) {
+        return;
     }
     (void)SaveResumeFileAtomic(CtlPathForPart(part), rs);
 }
@@ -1079,14 +1364,15 @@ void DownloadTask::FinalizeDownload() {
     std::filesystem::path final_dst;
     std::string checksum;
     bool null_sink = false;
+    std::uint64_t epoch = 0;
     {
         std::scoped_lock lock(mutex_);
-        if (finalizing_ || state_ == TaskState::Completed || state_ == TaskState::Cancelled ||
-            state_ == TaskState::Failed) {
+        if (finalizing_ || state_ != TaskState::Downloading) {
             return;
         }
         finalizing_ = true;
         state_ = TaskState::Verifying;
+        epoch = launch_epoch_;
         if (checkpoint_timer_op_) {
             checkpoint_timer_op_->cancelled.store(true, std::memory_order_release);
         }
@@ -1102,10 +1388,10 @@ void DownloadTask::FinalizeDownload() {
 
     auto self = shared_from_this();
     self->conn_pool_.Clear();
-    std::jthread([self, dw, part, final_dst, checksum, null_sink]() mutable {
+    std::jthread([self, dw, part, final_dst, checksum, null_sink, epoch]() mutable {
         if (dw) {
             if (auto fl = dw->FlushAndWait(); !fl.has_value()) {
-                self->FailTask(fl.error());
+                self->FailTask(fl.error(), epoch);
                 return;
             }
             dw->Close();
@@ -1114,9 +1400,12 @@ void DownloadTask::FinalizeDownload() {
         if (!null_sink) {
             if (!checksum.empty()) {
                 if (auto vr = VerifyFileChecksum(part, checksum); !vr.has_value()) {
-                    self->FailTask(vr.error());
+                    self->FailTask(vr.error(), epoch);
                     return;
                 }
+            }
+            if (!self->IsLaunchCurrent(epoch)) {
+                return;
             }
             const std::filesystem::path unique_dst =
                 ResolveUniquePath(self->config_.output_dir, self->filename_);
@@ -1126,7 +1415,7 @@ void DownloadTask::FinalizeDownload() {
                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 self->FailTask(MakeError(ErrorCode::IoError, "Failed to rename .part to final file",
                                          static_cast<int>(GetLastError()))
-                                   .error());
+                                   .error(), epoch);
                 return;
             }
             std::error_code ec;
@@ -1137,6 +1426,9 @@ void DownloadTask::FinalizeDownload() {
         DoneCallback cb;
         {
             std::scoped_lock lock(self->mutex_);
+            if (self->launch_epoch_ != epoch || self->state_ != TaskState::Verifying) {
+                return;
+            }
             self->final_path_ = final_dst;
             self->state_ = TaskState::Completed;
             cb = std::move(self->done_cb_);
@@ -1147,13 +1439,14 @@ void DownloadTask::FinalizeDownload() {
     }).detach();
 }
 
-void DownloadTask::FailTask(Error err) {
+void DownloadTask::FailTask(Error err, std::optional<std::uint64_t> expected_epoch) {
     std::vector<std::shared_ptr<HttpStreamRequest>> to_cancel;
     DoneCallback cb;
     {
         std::scoped_lock lock(mutex_);
-        if (state_ == TaskState::Completed || state_ == TaskState::Cancelled ||
-            state_ == TaskState::Failed) {
+        if ((expected_epoch && *expected_epoch != launch_epoch_) ||
+            state_ == TaskState::Completed || state_ == TaskState::Cancelled ||
+            state_ == TaskState::Paused || state_ == TaskState::Failed) {
             return;
         }
         state_ = TaskState::Failed;

@@ -26,9 +26,7 @@ constexpr float kFieldH = 26.0F;
 constexpr float kFooterH = 44.0F;
 constexpr float kBtnH = 28.0F;
 
-constexpr std::array<const char*, 7> kCategoryOptions{"Auto",    "General", "Compressed",
-                                                      "Documents", "Music",  "Programs",
-                                                      "Video"};
+constexpr std::string_view kAutomaticCategory{"Auto (by file type)"};
 constexpr std::array<const char*, 6> kConnOptions{"Default", "1", "4", "8", "16", "32"};
 constexpr std::array<std::uint32_t, 6> kConnValues{0U, 1U, 4U, 8U, 16U, 32U};
 
@@ -48,17 +46,15 @@ AddUrlDialog::~AddUrlDialog() noexcept { Close(); }
 bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
                         SubmitCallback on_submit) {
     on_submit_ = std::move(on_submit);
+    popup_click_ = false;
     const auto settings = engine_.Settings();
+    captured_url_ = prefill.url;
+    user_agent_ = std::move(prefill.user_agent);
     url_input_.SetText(std::move(prefill.url));
     url_input_.Focus(true);
     filename_input_.SetText(std::move(prefill.filename));
     filename_input_.Blur();
-    save_dir_custom_ = !prefill.save_dir.empty();
-    if (!prefill.save_dir.empty()) {
-        save_dir_input_.SetText(std::move(prefill.save_dir));
-    } else {
-        save_dir_input_.SetText(WideToUtf8(settings.default_save_dir.wstring()).value_or(""));
-    }
+    save_dir_input_.SetText(std::move(prefill.save_dir));
     save_dir_input_.Blur();
     checksum_input_.SetText("");
     checksum_input_.Blur();
@@ -71,15 +67,22 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
 
     category_dd_ = DropdownState{};
     category_dd_.id = 1;
-    category_dd_.options.assign(kCategoryOptions.begin(), kCategoryOptions.end());
+    category_options_.assign(1, std::string(kAutomaticCategory));
+    for (const auto& category : settings.categories) {
+        category_options_.push_back(category.name);
+    }
+    std::size_t selection = 0;
     if (!prefill.category.empty()) {
-        for (std::size_t i = 0; i < kCategoryOptions.size(); ++i) {
-            if (prefill.category == kCategoryOptions[i]) {
-                category_dd_.selected_index = i;
-                break;
-            }
+        const auto it = std::ranges::find_if(category_options_.begin() + 1, category_options_.end(),
+                                             [&](std::string_view option) {
+            return CategoryNamesEqual(option, prefill.category);
+        });
+        selection = static_cast<std::size_t>(it - category_options_.begin());
+        if (it == category_options_.end()) {
+            category_options_.push_back(std::move(prefill.category));
         }
     }
+    SelectCategory(selection, settings);
 
     conns_dd_ = DropdownState{};
     conns_dd_.id = 2;
@@ -110,6 +113,11 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
     cb.on_mouse_move = [this](float x, float y) {
         mouse_x_ = x;
         mouse_y_ = y;
+        if (category_dd_.open || conns_dd_.open) {
+            host_.Window().SetCursorShape(CursorShape::Arrow);
+            host_.RequestRedraw();
+            return;
+        }
         const std::array<std::pair<TextInputState*, SkRect>, 6> fields{{
             {&url_input_, url_rect_},
             {&filename_input_, filename_rect_},
@@ -140,7 +148,20 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
         host_.Window().SetCursorShape(CursorShape::Arrow);
         host_.RequestRedraw();
     };
+    cb.on_mouse_wheel = [this](float delta, float x, float y, bool) {
+        if (!category_dd_.open || !category_dd_.popup_rect.Contains(x, y) || delta == 0.0F) {
+            return;
+        }
+        if (delta < 0.0F) {
+            ++category_offset_;
+        } else if (category_offset_ > 0) {
+            --category_offset_;
+        }
+        LayoutCategoryPopup();
+        host_.RequestRedraw();
+    };
     cb.on_capture_lost = [this]() {
+        popup_click_ = false;
         url_input_.mouse_selecting = false;
         filename_input_.mouse_selecting = false;
         save_dir_input_.mouse_selecting = false;
@@ -154,28 +175,17 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
             return;
         }
         if (down) {
-            if (category_dd_.open) {
+            popup_click_ = category_dd_.open || conns_dd_.open;
+            if (popup_click_) {
                 if (const auto hit = category_dd_.HitTestItem(x, y)) {
-                    category_dd_.selected_index = *hit;
-                    category_dd_.Close();
-                    if (!save_dir_custom_ && *hit > 0U && *hit < kCategoryOptions.size()) {
-                        const auto dir = engine_.Settings().SaveDirForCategory(
-                            kCategoryOptions[*hit]);
-                        save_dir_input_.SetText(WideToUtf8(dir.wstring()).value_or(""));
-                    }
-                    host_.RequestRedraw();
-                    return;
+                    SelectCategory(category_offset_ + *hit, engine_.Settings());
+                } else if (const auto connection = conns_dd_.HitTestItem(x, y)) {
+                    conns_dd_.selected_index = *connection;
                 }
                 category_dd_.Close();
-            }
-            if (conns_dd_.open) {
-                if (const auto hit = conns_dd_.HitTestItem(x, y)) {
-                    conns_dd_.selected_index = *hit;
-                    conns_dd_.Close();
-                    host_.RequestRedraw();
-                    return;
-                }
                 conns_dd_.Close();
+                host_.RequestRedraw();
+                return;
             }
 
             const std::array<std::pair<TextInputState*, SkRect>, 6> fields{{
@@ -205,26 +215,18 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
             }
 
             if (cat_dd_rect_.contains(x, y)) {
-                conns_dd_.Close();
-                if (category_dd_.open) {
-                    category_dd_.Close();
-                } else {
-                    category_dd_.open = true;
-                    LayoutDropdownPopup(category_dd_, FromSkRect(cat_dd_rect_),
-                                        host_.LogicalWidth(), host_.LogicalHeight(), 22.0F);
-                }
+                popup_click_ = true;
+                category_offset_ = selected_category_;
+                LayoutCategoryPopup();
+                host_.Window().SetCursorShape(CursorShape::Arrow);
                 host_.RequestRedraw();
                 return;
             }
             if (advanced_open_ && conn_dd_rect_.contains(x, y)) {
-                category_dd_.Close();
-                if (conns_dd_.open) {
-                    conns_dd_.Close();
-                } else {
-                    conns_dd_.open = true;
-                    LayoutDropdownPopup(conns_dd_, FromSkRect(conn_dd_rect_),
-                                        host_.LogicalWidth(), host_.LogicalHeight(), 22.0F);
-                }
+                popup_click_ = true;
+                LayoutDropdownPopup(conns_dd_, FromSkRect(conn_dd_rect_),
+                                    host_.LogicalWidth(), host_.LogicalHeight(), 22.0F);
+                host_.Window().SetCursorShape(CursorShape::Arrow);
                 host_.RequestRedraw();
                 return;
             }
@@ -239,6 +241,10 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
         user_input_.mouse_selecting = false;
         pass_input_.mouse_selecting = false;
 
+        // Closing or choosing a popup row on mouse-down must also consume its release.
+        if (std::exchange(popup_click_, false) || category_dd_.open || conns_dd_.open) {
+            return;
+        }
         if (probe_btn_.contains(x, y)) {
             if (!probing_) {
                 TriggerProbe();
@@ -246,7 +252,6 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
         } else if (browse_btn_.contains(x, y)) {
             if (auto chosen = Win32Window::BrowseFolderDialog(host_.Window().Hwnd())) {
                 save_dir_input_.SetText(WideToUtf8(chosen->wstring()).value_or(""));
-                save_dir_custom_ = true;
                 host_.RequestRedraw();
             }
         } else if (adv_btn_.contains(x, y)) {
@@ -296,16 +301,12 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
         const std::array<TextInputState*, 6> order{&url_input_,    &filename_input_,
                                                    &save_dir_input_, &checksum_input_,
                                                    &user_input_,     &pass_input_};
-        if (auto* inp = ActiveInput(order)) {
-            bool modified = false;
-            if (HandleTextInputKey(*inp, vk, ctrl, shift, {get_clip, set_clip}, &modified)) {
-                if (modified && inp == &save_dir_input_) {
-                    save_dir_custom_ = true;
-                }
-                cursor_visible_ = true;
-                host_.Window().ResetCursorTimer(530);
-                host_.RequestRedraw();
-            }
+        const TextInputKeyCallbacks clipboard{.get_clipboard = get_clip, .set_clipboard = set_clip};
+        if (auto* inp = ActiveInput(order);
+            inp != nullptr && HandleTextInputKey(*inp, vk, ctrl, shift, clipboard)) {
+            cursor_visible_ = true;
+            host_.Window().ResetCursorTimer(530);
+            host_.RequestRedraw();
         }
     };
     cb.on_char = [this](std::uint32_t cp) {
@@ -317,9 +318,6 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
                                                    &user_input_,     &pass_input_};
         if (auto* inp = ActiveInput(order)) {
             inp->InsertChar(cp);
-            if (inp == &save_dir_input_) {
-                save_dir_custom_ = true;
-            }
             cursor_visible_ = true;
             host_.Window().ResetCursorTimer(530);
             host_.RequestRedraw();
@@ -349,6 +347,26 @@ bool AddUrlDialog::Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill,
     return ok;
 }
 
+void AddUrlDialog::SelectCategory(std::size_t index, const AppSettings& settings) {
+    selected_category_ = index;
+    save_dir_input_.placeholder = index == 0
+        ? "Choose automatically by file type"
+        : WideToUtf8(settings.SaveDirForCategory(category_options_.at(index)).native()).value_or("");
+}
+
+void AddUrlDialog::LayoutCategoryPopup() {
+    constexpr float item_height = 22.0F;
+    const auto visible = std::min(category_options_.size(), static_cast<std::size_t>(
+        std::max(1.0F, (host_.LogicalHeight() - 12.0F) / item_height)));
+    category_offset_ = std::min(category_offset_, category_options_.size() - visible);
+    const auto begin = category_options_.begin() + static_cast<std::ptrdiff_t>(category_offset_);
+    category_dd_.options.assign(begin, begin + static_cast<std::ptrdiff_t>(visible));
+    category_dd_.selected_index = selected_category_ < category_offset_
+        ? visible : selected_category_ - category_offset_;
+    LayoutDropdownPopup(category_dd_, FromSkRect(cat_dd_rect_), host_.LogicalWidth(),
+                        host_.LogicalHeight(), item_height);
+}
+
 void AddUrlDialog::Close() noexcept {
     if (probe_state_) {
         {
@@ -357,6 +375,10 @@ void AddUrlDialog::Close() noexcept {
         }
         probe_state_.reset();
     }
+    captured_url_.clear();
+    referer_.clear();
+    cookies_.clear();
+    user_agent_.clear();
     host_.Destroy();
 }
 
@@ -378,6 +400,14 @@ void AddUrlDialog::ToggleAdvanced() noexcept {
     }
     host_.Window().ResizeClient(kDialogWidth, advanced_open_ ? kExpandedHeight : kCollapsedHeight);
     host_.RequestRedraw();
+}
+
+void AddUrlDialog::DropMismatchedCapture() {
+    if (url_input_.text != captured_url_) {
+        referer_.clear();
+        cookies_.clear();
+        user_agent_.clear();
+    }
 }
 
 void AddUrlDialog::TriggerProbe() {
@@ -406,7 +436,8 @@ void AddUrlDialog::TriggerProbe() {
     tls.check_revocation = settings.check_revocation;
 
     HWND hwnd = host_.Window().Hwnd();
-    engine_.ProbeUrl(url_input_.text, tls, [st, hwnd](Result<ProbeResult> res) {
+    DropMismatchedCapture();
+    auto on_probe = [st, hwnd](Result<ProbeResult> res) {
         std::scoped_lock lk(st->mutex);
         if (!st->alive) {
             return;
@@ -416,7 +447,8 @@ void AddUrlDialog::TriggerProbe() {
         if (hwnd != nullptr) {
             PostMessageW(hwnd, WM_APP + 1, 0, 0);
         }
-    });
+    };
+    engine_.ProbeUrl(url_input_.text, tls, std::move(on_probe), referer_, cookies_, user_agent_);
 }
 
 void AddUrlDialog::PollProbeResult() {
@@ -477,13 +509,15 @@ void AddUrlDialog::Submit(bool start_immediately) {
             req.save_dir = std::filesystem::path(*w);
         }
     }
-    if (category_dd_.selected_index > 0 && category_dd_.selected_index < kCategoryOptions.size()) {
-        req.category = kCategoryOptions[category_dd_.selected_index];
+    if (selected_category_ > 0 && selected_category_ < category_options_.size()) {
+        req.category = category_options_.at(selected_category_);
     }
     if (conns_dd_.selected_index < kConnValues.size()) {
         req.max_connections = kConnValues[conns_dd_.selected_index];
     }
     req.checksum = checksum_input_.text;
+    DropMismatchedCapture();
+    req.user_agent = user_agent_;
     req.referer = referer_;
     req.cookies = cookies_;
     req.username = user_input_.text;
@@ -584,8 +618,8 @@ void AddUrlDialog::RenderOffscreen(SkCanvas* canvas, float width, float height) 
 
     draw_label(cat_dd_rect_, 16.0F, "Category");
     DrawDropdownTrigger(canvas, cat_dd_rect_,
-                        category_dd_.selected_index < category_dd_.options.size()
-                            ? category_dd_.options[category_dd_.selected_index]
+                        selected_category_ < category_options_.size()
+                            ? category_options_.at(selected_category_)
                             : "Auto",
                         fonts_.ui, palette_, cat_dd_rect_.contains(mouse_x_, mouse_y_),
                         category_dd_.open);

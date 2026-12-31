@@ -43,17 +43,64 @@ bool DownloadQueue::MoveToFront(DownloadId id) noexcept {
     return true;
 }
 
+bool DownloadQueue::MoveUp(DownloadId id) noexcept {
+    SortEntries();
+    const auto it = std::ranges::find(entries_, id, &Entry::id);
+    if (it == entries_.end() || it == entries_.begin() || (it - 1)->priority != it->priority) {
+        return false;
+    }
+    std::swap(it->seq, (it - 1)->seq);
+    return true;
+}
+
+bool DownloadQueue::MoveDown(DownloadId id) noexcept {
+    SortEntries();
+    const auto it = std::ranges::find(entries_, id, &Entry::id);
+    if (it == entries_.end() || it + 1 == entries_.end() || (it + 1)->priority != it->priority) {
+        return false;
+    }
+    std::swap(it->seq, (it + 1)->seq);
+    return true;
+}
+
+bool DownloadQueue::MoveToBottom(DownloadId id) noexcept {
+    SortEntries();
+    const auto it = std::ranges::find(entries_, id, &Entry::id);
+    if (it == entries_.end() || it + 1 == entries_.end() || (it + 1)->priority != it->priority) {
+        return false;
+    }
+    it->seq = next_seq_++;
+    return true;
+}
+
+bool DownloadQueue::DispatchBefore(const Entry& a, const Entry& b) noexcept {
+    if (a.priority != b.priority) {
+        return a.priority > b.priority;
+    }
+    return a.seq < b.seq;
+}
+
+void DownloadQueue::SortEntries() noexcept {
+    std::ranges::sort(entries_, DispatchBefore);
+}
+
+std::vector<DownloadId> DownloadQueue::OrderedIds() const {
+    auto ordered = entries_;
+    std::ranges::sort(ordered, DispatchBefore);
+    std::vector<DownloadId> ids;
+    ids.reserve(ordered.size());
+    for (const auto& entry : ordered) {
+        ids.push_back(entry.id);
+    }
+    return ids;
+}
+
 std::vector<DownloadId> DownloadQueue::SelectToStart(std::uint32_t currently_active) {
     std::vector<DownloadId> out;
     if (currently_active >= max_concurrent_ || entries_.empty()) {
         return out;
     }
-    std::ranges::stable_sort(entries_, [](const Entry& a, const Entry& b) {
-        if (a.priority != b.priority) {
-            return static_cast<std::uint8_t>(a.priority) > static_cast<std::uint8_t>(b.priority);
-        }
-        return a.seq < b.seq;
-    });
+    SortEntries();
     const std::size_t slots = std::min<std::size_t>(max_concurrent_ - currently_active, entries_.size());
     out.reserve(slots);
     for (std::size_t i = 0; i < slots; ++i) {

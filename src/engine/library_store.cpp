@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <unordered_set>
 
 #include "base/json.hpp"
 #include "base/log.hpp"
@@ -22,6 +23,26 @@ namespace rdm {
 namespace {
 
 constexpr std::string_view kCookiePurpose{"rdm.download.cookies"};
+
+std::vector<DownloadId> ParseQueueOrder(const JsonValue& root) {
+    const auto* order = root.Find("queue_order");
+    if (order == nullptr || !order->IsArray()) {
+        return {};
+    }
+
+    std::vector<DownloadId> ids;
+    std::unordered_set<DownloadId> seen;
+    for (const auto& value : order->AsArray()) {
+        if (!value.IsInt() || value.AsInt() <= 0) {
+            continue;
+        }
+        const auto id = static_cast<DownloadId>(value.AsInt());
+        if (seen.insert(id).second) {
+            ids.push_back(id);
+        }
+    }
+    return ids;
+}
 
 Result<void> WriteAtomic(const std::filesystem::path& path, std::string_view content) {
     std::error_code ec;
@@ -76,7 +97,8 @@ Result<void> WriteAtomic(const std::filesystem::path& path, std::string_view con
 } // namespace
 
 Result<void> SaveLibraryAtomic(const std::filesystem::path& path,
-                               const std::vector<DownloadRecord>& records) {
+                               const std::vector<DownloadRecord>& records,
+                               std::span<const DownloadId> queue_order) {
     JsonObject root;
     root["version"] = std::int64_t{1};
     JsonArray arr;
@@ -106,6 +128,9 @@ Result<void> SaveLibraryAtomic(const std::filesystem::path& path,
         o["speed_limit_bps"] = static_cast<std::int64_t>(r.speed_limit_bps);
         o["checksum"] = r.checksum;
         o["referer"] = r.referer;
+        if (!r.user_agent.empty()) {
+            o["user_agent"] = r.user_agent;
+        }
         auto protected_cookies = ProtectSecretString(r.cookies, kCookiePurpose);
         if (!protected_cookies) {
             return std::unexpected(protected_cookies.error());
@@ -118,13 +143,31 @@ Result<void> SaveLibraryAtomic(const std::filesystem::path& path,
         arr.emplace_back(std::move(o));
     }
     root["items"] = std::move(arr);
+    JsonArray order;
+    order.reserve(queue_order.size());
+    for (const auto id : queue_order) {
+        if (id != 0) {
+            order.emplace_back(static_cast<std::int64_t>(id));
+        }
+    }
+    if (!order.empty()) {
+        root["queue_order"] = std::move(order);
+    }
     return WriteAtomic(path, JsonValue(std::move(root)).Dump(2));
 }
 
 Result<std::vector<DownloadRecord>> LoadLibrary(const std::filesystem::path& path) {
+    auto loaded = LoadLibraryWithQueue(path);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    return std::move(loaded->records);
+}
+
+Result<LoadedLibrary> LoadLibraryWithQueue(const std::filesystem::path& path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
-        return std::vector<DownloadRecord>{};
+        return LoadedLibrary{};
     }
 
     std::ifstream in(path, std::ios::binary);
@@ -142,12 +185,12 @@ Result<std::vector<DownloadRecord>> LoadLibrary(const std::filesystem::path& pat
         return MakeError(ErrorCode::ParseError, "Corrupt downloads.json; backed up to .bak");
     }
 
+    LoadedLibrary out{.records = {}, .queue_order = ParseQueueOrder(*parsed)};
+
     const auto* items = parsed->Find("items");
     if (items == nullptr || !items->IsArray()) {
-        return std::vector<DownloadRecord>{};
+        return out;
     }
-
-    std::vector<DownloadRecord> out;
     for (const auto& el : items->AsArray()) {
         if (!el.IsObject()) {
             continue;
@@ -218,6 +261,10 @@ Result<std::vector<DownloadRecord>> LoadLibrary(const std::filesystem::path& pat
         if (const auto* v = el.Find("referer"); v != nullptr && v->IsString()) {
             r.referer = v->AsString();
         }
+        if (const auto* v = el.Find("user_agent"); v != nullptr && v->IsString() &&
+            v->AsString().find_first_of("\r\n\0", 0, 3) == std::string::npos) {
+            r.user_agent = v->AsString();
+        }
         if (const auto* v = el.Find("cookies"); v != nullptr && v->IsString()) {
             auto cookies = UnprotectSecretString(v->AsString(), kCookiePurpose);
             if (cookies) {
@@ -238,7 +285,7 @@ Result<std::vector<DownloadRecord>> LoadLibrary(const std::filesystem::path& pat
         if (const auto* v = el.Find("error_message"); v != nullptr && v->IsString()) {
             r.error_message = v->AsString();
         }
-        out.push_back(std::move(r));
+        out.records.push_back(std::move(r));
     }
     return out;
 }

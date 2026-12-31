@@ -24,6 +24,7 @@ struct AddUrlPrefill {
     std::string cookies;
     std::string category;
     std::string save_dir;
+    std::string user_agent;
 };
 
 class AddUrlDialog {
@@ -37,7 +38,8 @@ public:
 
     bool Open(HWND owner, bool dark_title_bar, AddUrlPrefill prefill, SubmitCallback on_submit);
     void Close() noexcept;
-    [[nodiscard]] bool IsOpen() const noexcept { return host_.Window().Hwnd() != nullptr; }
+    [[nodiscard]] HWND Hwnd() const noexcept { return host_.Window().Hwnd(); }
+    [[nodiscard]] bool IsOpen() const noexcept { return Hwnd() != nullptr; }
 
     void UpdatePalette(const ThemePalette& palette, bool dark_title_bar) noexcept;
     void RenderOffscreen(SkCanvas* canvas, float width, float height);
@@ -52,6 +54,9 @@ private:
 
     void Layout(float width, float height) noexcept;
     void ToggleAdvanced() noexcept;
+    void DropMismatchedCapture();
+    void SelectCategory(std::size_t index, const AppSettings& settings);
+    void LayoutCategoryPopup();
     void TriggerProbe();
     void PollProbeResult();
     void Submit(bool start_immediately);
@@ -70,6 +75,9 @@ private:
     TextInputState pass_input_{"", "Password (optional)"};
 
     DropdownState category_dd_;
+    std::vector<std::string> category_options_;
+    std::size_t selected_category_{0};
+    std::size_t category_offset_{0};
     DropdownState conns_dd_;
 
     std::string probe_size_text_;
@@ -78,8 +86,9 @@ private:
     bool probe_resumable_{false};
     bool probing_{false};
     bool advanced_open_{false};
-    bool save_dir_custom_{false};
     std::string error_text_;
+    std::string captured_url_;
+    std::string user_agent_;
     std::string referer_;
     std::string cookies_;
     std::shared_ptr<SharedProbeState> probe_state_;
@@ -102,6 +111,7 @@ private:
     SkRect cancel_btn_{SkRect::MakeEmpty()};
 
     bool cursor_visible_{true};
+    bool popup_click_{false};
     float mouse_x_{-1.0F};
     float mouse_y_{-1.0F};
 };

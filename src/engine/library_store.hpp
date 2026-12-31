@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -30,14 +31,22 @@ struct DownloadRecord {
     std::string checksum;
     std::string referer;
     std::string cookies;
+    std::string user_agent;
     std::int64_t added_at_epoch_sec{0};
     std::int64_t completed_at_epoch_sec{0};
     std::int64_t last_try_epoch_sec{0};
     std::string error_message;
 };
 
+struct LoadedLibrary {
+    std::vector<DownloadRecord> records;
+    std::vector<DownloadId> queue_order;
+};
+
 [[nodiscard]] Result<void> SaveLibraryAtomic(const std::filesystem::path& path,
-                                             const std::vector<DownloadRecord>& records);
+                                             const std::vector<DownloadRecord>& records,
+                                             std::span<const DownloadId> queue_order = {});
 [[nodiscard]] Result<std::vector<DownloadRecord>> LoadLibrary(const std::filesystem::path& path);
+[[nodiscard]] Result<LoadedLibrary> LoadLibraryWithQueue(const std::filesystem::path& path);
 
 } // namespace rdm

@@ -35,6 +35,7 @@ struct RouteConfig {
     std::string etag;
     std::string last_modified;
     bool honor_if_range{true};
+    bool require_if_match_instead_of_if_range{false};
     bool chunked{false};
     std::string redirect_to;
     int redirect_status{302};
@@ -54,6 +55,8 @@ struct RouteConfig {
     std::string digest_realm{"rdm-test"};
     bool keep_alive{true};
     std::string content_type{"application/octet-stream"};
+    std::map<std::string, std::string> required_headers;
+    std::vector<std::string> forbidden_headers;
 };
 
 struct TestServerOptions {

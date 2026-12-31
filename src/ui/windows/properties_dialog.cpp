@@ -22,7 +22,7 @@ struct PropDef {
     constexpr PropDef(PropField f, SkRect r, const char* l) noexcept : id(f), rect(r), label(l) {}
 };
 
-constexpr std::array<PropDef, 13> kPropDefs{{
+constexpr std::array<PropDef, 14> kPropDefs{{
     {PropField::Url, SkRect::MakeXYWH(112, 84, 412, 26), "Address"},
     {PropField::Referer, SkRect::MakeXYWH(112, 120, 412, 26), "Referer"},
     {PropField::Cookies, SkRect::MakeXYWH(112, 156, 412, 26), "Cookies"},
@@ -33,6 +33,7 @@ constexpr std::array<PropDef, 13> kPropDefs{{
     {PropField::Connections, SkRect::MakeXYWH(112, 300, 56, 26), "Connections"},
     {PropField::ConnDown, SkRect::MakeXYWH(172, 300, 24, 26), ""},
     {PropField::ConnUp, SkRect::MakeXYWH(198, 300, 24, 26), ""},
+    {PropField::VerifyChecksum, SkRect::MakeXYWH(16, 380, 136, 28), "Verify Checksum..."},
     {PropField::SaveResume, SkRect::MakeXYWH(240, 380, 116, 28), "Save & Resume"},
     {PropField::Save, SkRect::MakeXYWH(364, 380, 76, 28), "Save"},
     {PropField::Cancel, SkRect::MakeXYWH(448, 380, 76, 28), "Cancel"},
@@ -45,6 +46,11 @@ constexpr std::array<PropDef, 13> kPropDefs{{
         }
     }
     return kPropDefs.front();
+}
+
+[[nodiscard]] bool IsFooterButton(PropField field) noexcept {
+    return field == PropField::VerifyChecksum || field == PropField::SaveResume ||
+           field == PropField::Save || field == PropField::Cancel;
 }
 
 [[nodiscard]] bool IsMutatingTextKey(std::uint32_t key, bool ctrl) noexcept {
@@ -70,12 +76,14 @@ constexpr std::array<PropDef, 13> kPropDefs{{
 
 } // namespace
 
-bool PropertiesDialog::Open(HWND owner, bool dark_title_bar, DownloadId id, DoneCallback on_done) {
+bool PropertiesDialog::Open(HWND owner, bool dark_title_bar, DownloadId id, DoneCallback on_done,
+                            VerifyCallback on_verify) {
     const auto rec = engine_.GetDownloadRecord(id);
     if (!rec.has_value()) {
         return false;
     }
     on_done_ = std::move(on_done);
+    on_verify_ = std::move(on_verify);
     form_ = PropertiesForm(*rec, engine_.Settings());
     dropdown_ = {};
     dropdown_field_ = PropField::None;
@@ -211,6 +219,9 @@ bool PropertiesDialog::Visible(PropField field) const noexcept {
     if (field == PropField::SaveResume) {
         return form_.CanResume();
     }
+    if (field == PropField::VerifyChecksum) {
+        return form_.Completed();
+    }
     return field != PropField::None;
 }
 
@@ -222,7 +233,7 @@ bool PropertiesDialog::Enabled(PropField field) const noexcept {
         return field == PropField::Url || field == PropField::Referer ||
                field == PropField::Cookies || field == PropField::Checksum ||
                field == PropField::Category || field == PropField::Save ||
-               field == PropField::Cancel;
+               field == PropField::Cancel || (field == PropField::VerifyChecksum && on_verify_);
     }
     if (field == PropField::Save && !form_.Changed()) {
         return false;
@@ -273,6 +284,11 @@ void PropertiesDialog::Activate(PropField field) {
         break;
     case PropField::ConnDown: form_.StepConnections(-1); break;
     case PropField::ConnUp: form_.StepConnections(1); break;
+    case PropField::VerifyChecksum:
+        if (Enabled(field)) {
+            on_verify_(form_.saved.id);
+        }
+        return;
     case PropField::SaveResume: Save(true); return;
     case PropField::Save: Save(false); return;
     case PropField::Cancel: Close(); return;
@@ -373,7 +389,7 @@ void PropertiesDialog::EditKey(TextInputState& input, std::uint32_t key, bool ct
                              ? std::function<std::string()>{}
                              : [hwnd] { return Win32Window::GetClipboardText(hwnd); },
         .set_clipboard =
-            [hwnd](std::string_view value) { Win32Window::SetClipboardText(hwnd, value); },
+            [hwnd](std::string_view value) { (void)Win32Window::SetClipboardText(hwnd, value); },
     };
     bool modified = false;
     if (HandleTextInputKey(input, key, ctrl, shift, clipboard, &modified)) {
@@ -430,16 +446,7 @@ void PropertiesDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
         return;
     }
     if (key == VK_RETURN) {
-        if (focus_ == PropField::Cancel) {
-            Close();
-        } else if (focus_ == PropField::SaveResume ||
-                   (Input(focus_) != nullptr && form_.CanResume())) {
-            Save(true);
-        } else if (Enabled(PropField::Save)) {
-            Save(false);
-        } else if (focus_ == PropField::Category || focus_ == PropField::Priority) {
-            Activate(focus_);
-        }
+        Enter();
         return;
     }
     if (auto* input = Input(focus_); input != nullptr) {
@@ -451,18 +458,21 @@ void PropertiesDialog::Key(std::uint32_t key, bool ctrl, bool shift) {
     }
 }
 
-void PropertiesDialog::DrawSingleField(SkCanvas* canvas, PropField id, SkRect rect,
-                                       const char* label) {
-    if (!Visible(id)) {
+void PropertiesDialog::Enter() {
+    if (focus_ == PropField::VerifyChecksum || focus_ == PropField::Cancel) {
+        Activate(focus_);
         return;
     }
-    if (id != PropField::SaveResume && id != PropField::Save && id != PropField::Cancel &&
-        !std::string_view(label).empty()) {
-        const float lx = (id == PropField::Priority) ? 308.0F : 16.0F;
-        const float lw = (id == PropField::Priority) ? 52.0F : 88.0F;
-        DrawTextBox(canvas, label, fonts_.ui, palette_.text_secondary,
-                    SkRect::MakeXYWH(lx, rect.top(), lw, rect.height()), TextAlign::Left, false);
+    if (focus_ == PropField::SaveResume || (Input(focus_) != nullptr && form_.CanResume())) {
+        Save(true);
+    } else if (Enabled(PropField::Save)) {
+        Save(false);
+    } else if (focus_ == PropField::Category || focus_ == PropField::Priority) {
+        Activate(focus_);
     }
+}
+
+void PropertiesDialog::DrawSingleField(SkCanvas* canvas, PropField id, SkRect rect) {
     const bool enabled = Enabled(id);
     const bool hover = enabled && rect.contains(mouse_x_, mouse_y_);
     if (auto* input = Input(id); input != nullptr) {
@@ -497,7 +507,18 @@ void PropertiesDialog::DrawSingleField(SkCanvas* canvas, PropField id, SkRect re
 
 void PropertiesDialog::DrawFields(SkCanvas* canvas) {
     for (const auto& def : kPropDefs) {
-        DrawSingleField(canvas, def.id, def.rect, def.label);
+        if (!Visible(def.id) || IsFooterButton(def.id)) {
+            continue;
+        }
+        if (!std::string_view(def.label).empty()) {
+            const bool priority = def.id == PropField::Priority;
+            const float x = priority ? 308.0F : 16.0F;
+            const float width = priority ? 52.0F : 88.0F;
+            DrawTextBox(canvas, def.label, fonts_.ui, palette_.text_secondary,
+                        SkRect::MakeXYWH(x, def.rect.top(), width, def.rect.height()),
+                        TextAlign::Left, false);
+        }
+        DrawSingleField(canvas, def.id, def.rect);
     }
 }
 
@@ -553,9 +574,19 @@ void PropertiesDialog::RenderOffscreen(SkCanvas* canvas, float width, float heig
     const float err_max_x = (form_.CanResume() ? PropInfo(PropField::SaveResume).rect.left()
                                                : PropInfo(PropField::Save).rect.left()) -
                             8.0F;
-    DrawClassicDialogFooter(canvas, width, height, palette_, error_text_, &fonts_.ui, err_max_x);
+    DrawClassicDialogFooter(canvas, width, height, palette_,
+                            form_.Completed() ? std::string_view{} : error_text_, &fonts_.ui,
+                            err_max_x);
+    if (form_.Completed()) {
+        (void)DrawWrappedTextBox(
+            canvas, error_text_, fonts_.ui, palette_.status_error,
+            SkRect::MakeLTRB(PropInfo(PropField::VerifyChecksum).rect.right() + 8.0F, 378.0F,
+                             err_max_x, 410.0F),
+            TextAlign::Left, VerticalAlign::Center);
+    }
 
-    for (const PropField btn : {PropField::SaveResume, PropField::Save, PropField::Cancel}) {
+    for (const PropField btn : {PropField::VerifyChecksum, PropField::SaveResume, PropField::Save,
+                                PropField::Cancel,}) {
         if (!Visible(btn)) {
             continue;
         }

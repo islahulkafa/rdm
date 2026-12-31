@@ -27,18 +27,19 @@
     }
   }
 
+  function basename(filename) {
+    return typeof filename === "string" ? filename.split(/[\\/]/).pop().trim() : "";
+  }
+
   function extractExtension(filename, url) {
-    let name = typeof filename === "string" ? filename.trim() : "";
-    if (!name && typeof url === "string" && url) {
+    let base = basename(filename);
+    if (!base && typeof url === "string" && url) {
       try {
-        const u = new URL(url);
-        const seg = u.pathname.split("/").pop() || "";
-        name = seg;
+        base = basename(new URL(url).pathname);
       } catch {
-        name = "";
+        return "";
       }
     }
-    const base = name.split(/[\\/]/).pop() || "";
     const dot = base.lastIndexOf(".");
     if (dot <= 0 || dot + 1 >= base.length) {
       return "";
@@ -143,6 +144,7 @@
   const exported = {
     DEFAULT_SETTINGS,
     normalizeHost,
+    basename,
     extractExtension,
     normalizeList,
     normalizeSettings,

@@ -46,6 +46,9 @@ constexpr std::array<Field, static_cast<std::size_t>(None)> kFields{{
     {Folder, 2, SkRect::MakeXYWH(16, 64, 456, 26), ""},
     {Browse, 2, SkRect::MakeXYWH(480, 64, 84, 26), "Browse..."},
     {Categories, 2, SkRect::MakeXYWH(16, 124, 548, 132), ""},
+    {AddCategory, 2, SkRect::MakeXYWH(16, 292, 76, 26), "Add..."},
+    {EditCategory, 2, SkRect::MakeXYWH(100, 292, 76, 26), "Edit..."},
+    {DeleteCategory, 2, SkRect::MakeXYWH(184, 292, 76, 26), "Delete"},
     {ChangeFolder, 2, SkRect::MakeXYWH(328, 292, 120, 26), "Change folder..."},
     {ResetFolder, 2, SkRect::MakeXYWH(456, 292, 108, 26), "Reset folder"},
     {Proxy, 3, SkRect::MakeXYWH(136, 56, 196, 28), "Proxy mode"},
@@ -116,16 +119,15 @@ bool SettingsDialog::Open(HWND owner, bool dark_title_bar, bool portable, SavedC
         return true;
     }
     portable_ = portable;
+    dark_title_bar_ = dark_title_bar;
     on_saved_ = std::move(on_saved);
     on_register_browser_ = std::move(on_register_browser);
 
     auto settings = engine_.Settings();
     settings.start_with_windows = settings.start_with_windows || IsAutoStartEnabled(portable_);
     form_ = SettingsForm(settings);
-    selected_cat_ = 0;
     scroll_ = {};
-    scroll_.SetBounds(static_cast<float>(settings.categories.size()) * kRowHeight,
-                      Info(Categories).rect.height());
+    SelectCategory(0);
     dropdown_ = {};
     focus_ = Tabs;
     pressed_ = None;
@@ -193,6 +195,14 @@ bool SettingsDialog::Open(HWND owner, bool dark_title_bar, bool portable, SavedC
         }
         host_.RequestRedraw();
     };
+    cb.on_mouse_double_click = [this](MouseButton button, float x, float y) {
+        if (button == MouseButton::Left && active_tab_ == 2) {
+            if (const auto index = CategoryAt(x, y)) {
+                ReleaseCapture();
+                OpenCategory(index);
+            }
+        }
+    };
     cb.on_key = [this](std::uint32_t key, bool down, bool ctrl, bool shift, bool) {
         if (down) {
             Key(key, ctrl, shift);
@@ -238,10 +248,15 @@ bool SettingsDialog::Open(HWND owner, bool dark_title_bar, bool portable, SavedC
     return ok;
 }
 
-void SettingsDialog::Close() noexcept { host_.Destroy(); }
+void SettingsDialog::Close() noexcept {
+    category_dialog_.Close();
+    host_.Destroy();
+}
 
 void SettingsDialog::UpdatePalette(const ThemePalette& palette, bool dark_title_bar) noexcept {
     palette_ = palette;
+    dark_title_bar_ = dark_title_bar;
+    category_dialog_.UpdatePalette(palette, dark_title_bar);
     host_.SetClearColor(palette_.bg_surface);
     host_.Window().SetDarkTitleBar(dark_title_bar);
     host_.RequestRedraw();
@@ -271,9 +286,11 @@ bool SettingsDialog::Enabled(Setting field) const {
     case Password:
     case Reveal: return form_.Manual();
     case Categories:
-    case ChangeFolder: return selected_cat_ < form_.overrides.size();
+    case EditCategory:
+    case ChangeFolder: return selected_cat_ < form_.categories.size();
+    case DeleteCategory: return form_.CanRenameCategory(selected_cat_);
     case ResetFolder:
-        return selected_cat_ < form_.overrides.size() && !form_.overrides.at(selected_cat_).empty();
+        return selected_cat_ < form_.categories.size() && !form_.categories.at(selected_cat_).save_dir.empty();
     case Register: return static_cast<bool>(on_register_browser_);
     default: return true;
     }
@@ -324,6 +341,58 @@ void SettingsDialog::SelectOption(std::size_t index) {
     dropdown_.Close();
 }
 
+std::optional<std::size_t> SettingsDialog::CategoryAt(float x, float y) const {
+    const auto rect = Info(Categories).rect;
+    if (!rect.contains(x, y) || x >= rect.right() - scroll_.ScrollbarInset()) {
+        return std::nullopt;
+    }
+    const auto index = static_cast<std::size_t>((y - rect.top() + scroll_.offset_y) / kRowHeight);
+    if (index < form_.categories.size()) {
+        return index;
+    }
+    return std::nullopt;
+}
+
+void SettingsDialog::SelectCategory(std::size_t index) {
+    const auto count = form_.categories.size();
+    scroll_.SetBounds(static_cast<float>(count) * kRowHeight, Info(Categories).rect.height());
+    selected_cat_ = count == 0 ? 0 : std::min(index, count - 1);
+    const float top = static_cast<float>(selected_cat_) * kRowHeight;
+    scroll_.ScrollToSmooth(std::clamp(scroll_.offset_y, top + kRowHeight - scroll_.viewport_height,
+                                     top), false);
+}
+
+void SettingsDialog::OpenCategory(std::optional<std::size_t> index) {
+    std::optional<CategoryRule> rule;
+    if (index) {
+        rule = form_.categories.at(*index);
+    }
+    const bool locked = index && !form_.CanRenameCategory(*index);
+    if (!category_dialog_.Open(host_.Window().Hwnd(), dark_title_bar_, rule, locked,
+                               [this, index](CategoryRule next) -> std::string {
+        if (const auto error = form_.ValidateCategory(index, next.name, next.extensions, next.save_dir);
+            !error.empty()) {
+            return std::string(error);
+        }
+        const auto selected = index.value_or(form_.categories.size());
+        if (index) {
+            form_.UpdateCategory(*index, std::move(next.name), std::move(next.extensions),
+                                 std::move(next.save_dir));
+        } else {
+            form_.AddCategory(std::move(next.name), std::move(next.extensions),
+                              std::move(next.save_dir));
+        }
+        SelectCategory(selected);
+        Focus(Categories);
+        invalid_ = None;
+        error_text_.clear();
+        host_.RequestRedraw();
+        return {};
+    })) {
+        error_text_ = "Could not open the category editor.";
+    }
+}
+
 void SettingsDialog::PointerText(float x, float y, bool down, bool shift) {
     auto& input = *Input(focus_);
     const auto rect = InputRect(focus_);
@@ -372,9 +441,8 @@ void SettingsDialog::MouseDown(float x, float y, bool shift) {
     Focus(field->id);
     if (focus_ == Categories) {
         if (!scroll_.BeginScrollbarDrag(Track(), x, y)) {
-            const auto index = static_cast<std::size_t>((y - field->rect.top() + scroll_.offset_y) / kRowHeight);
-            if (index < form_.overrides.size()) {
-                selected_cat_ = index;
+            if (const auto index = CategoryAt(x, y)) {
+                selected_cat_ = *index;
             }
         }
     } else if (Spinner(focus_) && x >= InputRect(focus_).right()) {
@@ -404,14 +472,8 @@ void SettingsDialog::Arrow(bool forward) {
         form_.Step(focus_, forward ? 1 : -1);
         invalid_ = None;
         error_text_.clear();
-    } else if (focus_ == Categories && !form_.overrides.empty()) {
-        if (forward && selected_cat_ + 1 < form_.overrides.size()) {
-            ++selected_cat_;
-        } else if (!forward && selected_cat_ > 0) {
-            --selected_cat_;
-        }
-        const float top = static_cast<float>(selected_cat_) * kRowHeight;
-        scroll_.ScrollToSmooth(std::clamp(scroll_.offset_y, top + kRowHeight - scroll_.viewport_height, top), false);
+    } else if (focus_ == Categories && Enabled(Categories)) {
+        SelectCategory(forward ? selected_cat_ + 1 : selected_cat_ - std::min(selected_cat_, std::size_t{1}));
     } else if (focus_ == Theme || focus_ == Proxy) {
         if (!dropdown_.open) {
             Activate(focus_);
@@ -515,14 +577,22 @@ void SettingsDialog::Activate(Setting field) {
     case Startup: form_.startup = !form_.startup; break;
     case Reveal: reveal_ = !reveal_; break;
     case Register: integration_status_ = on_register_browser_(); break;
+    case AddCategory: OpenCategory(std::nullopt); return;
+    case Categories:
+    case EditCategory: OpenCategory(selected_cat_); return;
+    case DeleteCategory:
+        if (form_.DeleteCategory(selected_cat_)) {
+            SelectCategory(selected_cat_);
+            Focus(Enabled(Categories) ? Categories : AddCategory);
+        }
+        break;
     case Browse:
     case ChangeFolder:
-    case Categories:
         if (const auto path = Win32Window::BrowseFolderDialog(host_.Window().Hwnd())) {
             if (field == Browse) {
                 form_.folder.SetText(WideToUtf8(path->native()).value_or(""));
             } else {
-                form_.overrides.at(selected_cat_) = *path;
+                form_.categories.at(selected_cat_).save_dir = *path;
             }
         }
         break;
@@ -606,7 +676,7 @@ void SettingsDialog::DrawFolders(SkCanvas* canvas) const {
     canvas->drawRect(SkRect::MakeXYWH(143, 100, 1, 24), fill);
     canvas->save();
     canvas->clipRect(body);
-    const auto& categories = form_.saved.categories;
+    const auto& categories = form_.categories;
     const float inset = scroll_.ScrollbarInset();
     const auto first = static_cast<std::size_t>(scroll_.offset_y / kRowHeight);
     for (std::size_t i = first; i < categories.size(); ++i) {
@@ -627,15 +697,20 @@ void SettingsDialog::DrawFolders(SkCanvas* canvas) const {
     canvas->restore();
     DrawScrollbar(canvas, body, scroll_, mouse_x_, mouse_y_, palette_);
     if (selected_cat_ < categories.size()) {
-        std::string types;
-        for (const auto& ext : categories.at(selected_cat_).extensions) {
-            if (!types.empty()) {
-                types += ", ";
-            }
-            types += ext;
+        auto types = SettingsForm::FormatExtensionsList(categories.at(selected_cat_).extensions);
+        if (types.empty()) {
+            types = SettingsForm::IsProtectedCategory(categories.at(selected_cat_).name)
+                        ? "Other file types" : "No extensions";
         }
-        text("File types", 16, 262, 116, palette_.text_secondary);
-        text(types.empty() ? "Other file types" : types, 152, 262, 412, palette_.text_primary);
+        constexpr float types_width = 412.0F;
+        const auto lines = WrapText(types, fonts_.ui, types_width);
+        if (lines.size() > 2) {
+            types = lines.front() + "\n" + EllipsizeText(lines.at(1) + " ...", fonts_.ui, types_width);
+        }
+        text("File types", 16, 260, 116, palette_.text_secondary);
+        (void)DrawWrappedTextBox(canvas, types, fonts_.ui, palette_.text_primary,
+                                 SkRect::MakeXYWH(152, 258, types_width, 32), TextAlign::Left,
+                                 VerticalAlign::Center, 16);
     }
 }
 
@@ -772,8 +847,9 @@ void SettingsDialog::RenderOffscreen(SkCanvas* canvas, float width, float height
     if (canvas == nullptr) {
         return;
     }
-    DrawClassicDialogFooter(canvas, width, height, palette_, invalid_ == None ? error_text_ : "",
-                            &fonts_.ui, 300);
+    DrawClassicDialogFooter(canvas, width, height, palette_,
+                            invalid_ == None || invalid_ == Folder ? error_text_ : "", &fonts_.ui,
+                            300);
     DrawPage(canvas);
     if (invalid_ != None) {
         SkPaint outline;
@@ -781,10 +857,11 @@ void SettingsDialog::RenderOffscreen(SkCanvas* canvas, float width, float height
         outline.setStyle(SkPaint::kStroke_Style);
         outline.setColor(ToSkColor(palette_.status_error));
         canvas->drawRect(InputRect(invalid_).makeOutset(0.5F, 0.5F), outline);
-        auto message = SkRect::MakeXYWH(136, 256, 428, 24);
         if (invalid_ == Folder) {
-            message = SkRect::MakeXYWH(16, 292, 304, 26);
-        } else if (active_tab_ == 1) {
+            return;
+        }
+        auto message = SkRect::MakeXYWH(136, 256, 428, 24);
+        if (active_tab_ == 1) {
             message = SkRect::MakeXYWH(16, 264, 548, 24);
         }
         (void)DrawWrappedTextBox(canvas, error_text_, fonts_.ui, palette_.status_error,

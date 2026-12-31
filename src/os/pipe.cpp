@@ -176,6 +176,12 @@ std::string EncodePipeCommandJson(const PipeCommand& cmd) {
         if (!cmd.referer.empty()) {
             obj["referer"] = JsonValue(cmd.referer);
         }
+        if (!cmd.user_agent.empty()) {
+            obj["user_agent"] = JsonValue(cmd.user_agent);
+        }
+        if (cmd.browser_capture) {
+            obj["browser_capture"] = JsonValue(true);
+        }
         if (!cmd.cookies.empty()) {
             obj["cookies"] = JsonValue(cmd.cookies);
         }
@@ -241,6 +247,13 @@ Result<PipeCommand> DecodePipeCommandJson(std::string_view json) {
     read_opt("filename", out.filename);
     read_opt("referer", out.referer);
     read_opt("cookies", out.cookies);
+    read_opt("user_agent", out.user_agent);
+    if (out.user_agent.find_first_of("\r\n\0", 0, 3) != std::string::npos) {
+        return MakeError(ErrorCode::InvalidArgument, "Invalid browser User-Agent");
+    }
+    if (const auto* v = parsed->Find("browser_capture"); v != nullptr && v->IsBool()) {
+        out.browser_capture = v->AsBool(false);
+    }
     read_opt("category", out.category);
     read_opt("save_dir", out.save_dir);
     if (const auto* v = parsed->Find("auto_start"); v != nullptr && v->IsBool()) {

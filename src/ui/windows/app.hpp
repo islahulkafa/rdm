@@ -8,6 +8,7 @@
 #include "ui/windows/about_dialog.hpp"
 #include "ui/windows/add_url_dialog.hpp"
 #include "ui/windows/batch_dialog.hpp"
+#include "ui/windows/checksum_dialog.hpp"
 #include "ui/windows/download_complete_dialog.hpp"
 #include "ui/windows/main_window.hpp"
 #include "ui/windows/progress_window.hpp"
@@ -64,8 +65,12 @@ private:
     [[nodiscard]] HWND DialogOwnerIfForeground() const noexcept;
 
     void ProcessWake();
+    void StartAddressRefresh(DownloadId id);
+    void CancelAddressRefresh();
+    bool ConsumeAddressRefresh(const PipeCommand& cmd);
     void OpenAddUrlDialog(AddUrlPrefill prefill);
     void OpenProgressWindow(DownloadId id);
+    void OpenChecksumDialog(DownloadId id, HWND owner);
     void HandleDroppedFiles(const std::vector<std::filesystem::path>& files);
     void HandleDroppedOrClipboardUrl(std::string url);
     void ExecutePostAction(PostQueueAction action, const std::string& command);
@@ -88,12 +93,14 @@ private:
     std::unique_ptr<AddUrlDialog> add_url_dlg_;
     std::unique_ptr<BatchDialog> batch_dlg_;
     std::unique_ptr<PropertiesDialog> properties_dlg_;
+    std::unique_ptr<VerifyChecksumDialog> checksum_dlg_;
     std::unique_ptr<SettingsDialog> settings_dlg_;
     std::unique_ptr<SchedulerDialog> scheduler_dlg_;
     std::unique_ptr<RemoveDialog> remove_dlg_;
     std::unique_ptr<AboutDialog> about_dlg_;
     std::unique_ptr<DownloadCompleteDialog> complete_dlg_;
 
+    std::optional<DownloadId> pending_refresh_id_;
     std::string last_clipboard_url_;
     std::mutex pending_mutex_;
     std::vector<PendingCompletion> pending_completions_;
