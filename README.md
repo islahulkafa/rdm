@@ -9,20 +9,6 @@ High-performance native Windows HTTP/HTTPS download manager written in C++23 wit
 - **Crash-Safe Resume**: Preallocated `.part` payloads paired with CRC32-verified binary `.part.ctl` (`RDMC`) checkpoints, `ETag`/`If-Range` validation, and expired-URL replacement.
 - **Desktop & Browser Integration**: Skia/D3D12 main window, per-download progress windows with speed charts and segment maps, batch download dialog (`Ctrl+B`) with wildcard expansion and URL export, per-download properties dialog (`Alt+Enter`), scheduler dialog with post-queue actions, tray icon, clipboard monitor, user-SID-restricted named pipe IPC, `rdm_cli.exe`, and MV3 browser extension with capture-filter popup via `rdm_host.exe`.
 
-## Architecture
-
-```mermaid
-flowchart LR
-    UI["Skia D3D12 UI (rdm.exe)"] -->|"Add/Pause/Resume/Snapshot"| ENG["Engine & Queue"]
-    CLI["CLI (rdm_cli.exe)"] --> ENG
-    EXT["Browser Extension (extension/)"] -->|"stdio 4B JSON"| HOST["Native Host (rdm_host.exe)"]
-    HOST -->|"User-SID Named Pipe"| PIPE["PipeServer"] --> ENG
-    ENG --> TASK["DownloadTask + SegmentTable"]
-    TASK --> HTTP["HttpStreamRequest + Pool"]
-    HTTP --> OS["IoContext (IOCP) + Schannel TLS"]
-    TASK --> DISK["DiskWriter + ResumeFile (.part / .part.ctl)"]
-```
-
 ## Quickstart
 
 ### Prerequisites
@@ -49,25 +35,6 @@ Run a CLI download or launch the desktop UI:
 ```
 
 For browser integration, see the [extension setup instructions](docs/configuration.md#browser-extension-popup-filters).
-
-## Repository Layout
-
-```text
-rapid-download-manager/
-├── cmake/           Warning flags, sanitizer configs, dependency discovery
-├── docs/            Architecture, configuration, CLI, and resume format specs
-├── extension/       Manifest V3 Chrome/Edge/Firefox WebExtension
-├── scripts/         Skia external dependency sync and build helpers
-├── src/
-│   ├── base/        Result<T>, CRC32, UTF conversion, JSON parser, logger
-│   ├── cli/         rdm_cli executable
-│   ├── engine/      RangeSet, SegmentTable, RateLimiter, DiskWriter, Engine
-│   ├── host/        rdm_host Chrome/Firefox native messaging bridge
-│   ├── http/        URL parser, HTTP/1.1 parser, chunked decoder, auth, proxy
-│   ├── os/          IOCP, sockets, Schannel TLS, overlapped file, user-SID pipe
-│   └── ui/          Yoga layout, D3D12/Skia surface host, widgets, windows
-└── tests/           Unit tests, integration TestServer suite, libFuzzer, benchmarks
-```
 
 ## Testing & Verification
 
